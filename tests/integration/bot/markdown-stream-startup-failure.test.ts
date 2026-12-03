@@ -1,8 +1,9 @@
 import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
+import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentEvent } from '../../../src/agent/types.js';
+import { ChatPageAdapter } from '../../../src/agent/chatpage/adapter.js';
+import type { AgentAdapter, AgentEvent } from '../../../src/agent/types.js';
 import type { FakeAgentEvents } from '../../helpers/fake-agent.js';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
 import { log } from '../../../src/core/logger.js';
@@ -59,6 +60,7 @@ interface FakeLarkChannel {
     };
   };
   on(handlers: MessageHandlerMap): void;
+  getAppInfo(): Promise<{ ownerId: string }>;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   getChatMode(chatId: string): Promise<'group' | 'topic'>;
@@ -429,6 +431,137 @@ describe('markdown stream startup failures', () => {
   });
 });
 
+describe('ChatPage IM intake', () => {
+  it('switches only from the owner’s direct message and retains the browser for queued and quoted turns', async () => {
+    const h = await createHarness({ agentKind: 'chatpage', messageReply: 'text', events: [{ type: 'done', terminationReason: 'normal' }] });
+    const browserInstanceId = 'inst-2-00000000-0000-4000-8000-000000000001';
+    const edgeId = 'inst-2-00000000-0000-4000-8000-000000000002';
+    const oldTarget = { clientId: 'client', browserInstanceId };
+    const chatpage = { ...oldTarget, browserProfiles: { edge: { browserInstanceId: edgeId } } };
+    h.profileConfig.chatpage = chatpage;
+    const scope = JSON.stringify([h.controls.profile, 'feishu', 'cli_test', 'oc_dm', 'ou_owner']);
+    await writeFile(join(h.tmp.profile, 'chatpage-continuations.json'), JSON.stringify({ version: 1, bindings: {
+      [scope]: {
+        generation: 0, messages: {}, replies: { om_old_reply: 0 }, tab: { ...oldTarget, tabId: 42 },
+        generations: { 0: { target: oldTarget, conversationId: 'external-task-chrome' } },
+      },
+    } }));
+    const adapter = new ChatPageAdapter(chatpage);
+    vi.spyOn(adapter, 'browserInstances').mockResolvedValue([{ id: edgeId, label: 'Edge Work', online: true }]);
+    vi.spyOn(adapter, 'run').mockImplementation(opts => h.agent.run(opts));
+    await startTestBridge({ ...h, agent: adapter });
+    const receive = (messageId: string, text: string, props: Partial<NormalizedMessage> = {}) =>
+      h.channel.handlers.message?.({ ...message(messageId, text), senderId: 'ou_owner', ...props });
+    await receive('om_non_owner_switch', '/profile edge', { senderId: 'ou_user' });
+    await receive('om_group_switch', '/profile edge', { chatType: 'group', chatId: 'oc_group' });
+    await receive('om_chrome', '发往 Chrome');
+    await receive('om_switch', '/profile edge');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ text: expect.stringContaining('已选中 Edge Work · 标识末尾 00000002（飞书别名 edge） · 网关在线。') });
+    await receive('om_edge', '发往 Edge');
+    await receive('om_chrome_quote', '追问 Chrome', { replyToMessageId: 'om_old_reply' });
+
+    await waitFor(() => h.agent.runOptions.length === 3);
+    expect(h.agent.runOptions.map(run => [run.prompt, run.chatpageBinding?.browserInstanceId, run.chatpageBinding?.dispatch?.tab?.tabId])).toEqual([
+      ['发往 Chrome', browserInstanceId, 42],
+      ['发往 Edge', edgeId, undefined],
+      ['追问 Chrome', browserInstanceId, 42],
+    ]);
+    await receive('om_check', '/profiles');
+    expect(h.channel.sent.at(-1)?.content).toEqual(expect.objectContaining({ card: expect.objectContaining({
+      header: expect.objectContaining({ title: expect.objectContaining({ content: '选择浏览器 Profile' }) }),
+      body: expect.objectContaining({ elements: expect.arrayContaining([
+        expect.objectContaining({ text: expect.objectContaining({ content: '当前 · Edge Work · 网关在线 · 00000002' }) }),
+      ]) }),
+    }) }));
+  });
+
+  it('gives the configured operator this app’s direct message and conversation history', async () => {
+    const h = await createHarness({ agentKind: 'chatpage', messageReply: 'text', events: [{ type: 'done', terminationReason: 'normal' }] });
+    h.profileConfig.chatpage = { mode: 'full', operatorOpenId: 'ou_operator', clientId: 'workspace-client', browserInstanceId: 'workspace-profile' };
+    const target = { clientId: 'workspace-client', browserInstanceId: 'workspace-profile' };
+    const scope = (app: string, user: string) => JSON.stringify([h.controls.profile, 'feishu', app, 'oc_dm', user]);
+    const entry = (conversationId: string) => ({ generation: 0, messages: {}, generations: { 0: { target, conversationId } } });
+    await writeFile(join(h.tmp.profile, 'chatpage-continuations.json'), JSON.stringify({ version: 1, bindings: {
+      [scope('cli_test', 'ou_owner')]: entry('owner-history'),
+      [scope('cli_other', 'ou_operator')]: entry('other-app-history'),
+      [scope('cli_test', 'ou_operator')]: entry('operator-history'),
+    } }));
+    await startTestBridge(h);
+    const receive = (messageId: string, senderId: string, chatType: 'p2p' | 'group' = 'p2p') =>
+      h.channel.handlers.message?.({ ...message(messageId, '检查当前项目'), senderId, chatType });
+    await receive('om_owner', 'ou_owner');
+    await receive('om_other', 'ou_user');
+    await receive('om_group', 'ou_operator', 'group');
+    expect(h.agent.runOptions).toHaveLength(0);
+    await receive('om_operator', 'ou_operator');
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(await h.agent.runOptions[0]?.chatpageBinding?.prepare(target, true)).toEqual({ conversationId: 'operator-history' });
+  });
+
+  it('accepts raw text from the owner in a direct message and blocks groups, other users and attachments', async () => {
+    const h = await createHarness({
+      agentKind: 'chatpage',
+      messageReply: 'text',
+      events: [
+        { type: 'text', delta: 'ChatPage 结果' },
+        { type: 'final_text', content: 'ChatPage 结果' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_non_owner', '拒绝其他用户'));
+    await h.channel.handlers.message?.({
+      ...message('om_group', '拒绝群聊'), senderId: 'ou_owner', chatId: 'oc_group', chatType: 'group',
+    });
+    await h.channel.handlers.message?.({
+      ...message('om_image', '拒绝图片'), senderId: 'ou_owner', rawContentType: 'image',
+    });
+    await waitFor(() => h.channel.sent.length > 0);
+    expect(lastMarkdown(h.channel)).toContain('单聊文本任务');
+    expect(h.agent.runOptions).toHaveLength(0);
+
+    await h.channel.handlers.message?.({
+      ...message('om_owner', '只传这条原始消息'), senderId: 'ou_owner',
+    });
+    await waitFor(() => h.channel.sent.length > 1);
+    expect(h.agent.runOptions).toHaveLength(1);
+    expect(h.agent.runOptions[0]?.prompt).toBe('只传这条原始消息');
+    expect(JSON.stringify(h.channel.sent)).toContain('ChatPage 结果');
+  });
+  it('lists and selects the owner’s history without dispatching a turn', async () => {
+    const h = await createHarness({
+      agentKind: 'chatpage',
+      messageReply: 'text',
+      events: [{ type: 'done', terminationReason: 'normal' }],
+    });
+    const target = { clientId: 'client', browserInstanceId: 'profile' };
+    const scope = JSON.stringify([h.controls.profile, 'feishu', 'cli_test', 'oc_dm', 'ou_owner']);
+    await writeFile(join(h.tmp.profile, 'chatpage-continuations.json'), JSON.stringify({
+      version: 1,
+      bindings: { [scope]: { generation: 1, messages: {}, generations: {
+        0: { target, conversationId: 'older' },
+        1: { target, conversationId: 'active' },
+      } } },
+    }));
+    await startTestBridge(h);
+    const receive = (messageId: string, content: string, senderId = 'ou_owner') =>
+      h.channel.handlers.message?.({ ...message(messageId, content), senderId });
+
+    await receive('om_other', '/resume', 'ou_user');
+    expect(h.channel.sent).toHaveLength(0);
+    await receive('om_list', '/resume');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ text: expect.stringContaining('会话 2（当前）') });
+    await receive('om_switch', '/resume 1');
+    expect(h.channel.sent.at(-1)?.content).toMatchObject({ text: expect.stringContaining('继续会话 1') });
+    expect(h.agent.runOptions).toHaveLength(0);
+
+    await receive('om_followup', '继续之前的问题');
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(await h.agent.runOptions[0]?.chatpageBinding?.prepare(target)).toEqual({ conversationId: 'older' });
+  });
+});
+
 async function createHarness(options: {
   reactionCreate?: () => Promise<{ data: { reaction_id: string } }>;
   stream?: StreamFn;
@@ -437,7 +570,7 @@ async function createHarness(options: {
   events?: FakeAgentEvents;
   messageReply?: 'card' | 'markdown' | 'text';
   /** Codex holds its answer back for a dedicated final reply; Claude streams it. */
-  agentKind?: 'claude' | 'codex';
+  agentKind?: 'claude' | 'codex' | 'chatpage';
 } = {}): Promise<{
   tmp: TmpProfile;
   channel: FakeLarkChannel;
@@ -464,7 +597,10 @@ async function createHarness(options: {
     codex: {
       binaryPath: '/usr/local/bin/codex',
     },
-    ...(options.messageReply ? { preferences: { messageReply: options.messageReply } } : {}),
+    ...(options.messageReply ? { preferences: {
+      messageReply: options.messageReply,
+      ...(options.agentKind === 'chatpage' ? { messageReplyMigrated: true } : {}),
+    } } : {}),
   });
   const profileConfig = {
     ...baseProfileConfig,
@@ -476,8 +612,8 @@ async function createHarness(options: {
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
-    id: 'codex',
-    displayName: 'Codex',
+    id: options.agentKind === 'chatpage' ? 'chatpage' : 'codex',
+    displayName: options.agentKind === 'chatpage' ? 'ChatPage' : 'Codex',
     events: options.events ?? [
       [
         {
@@ -508,8 +644,9 @@ async function createHarness(options: {
 }
 
 async function startTestBridge(h: {
+  tmp?: TmpProfile;
   profileConfig: ReturnType<typeof createDefaultProfileConfig>;
-  agent: FakeAgentAdapter;
+  agent: AgentAdapter;
   sessions: SessionStore;
   workspaces: WorkspaceStore;
   controls: ReturnType<typeof createControls>;
@@ -520,6 +657,13 @@ async function startTestBridge(h: {
     sessions: h.sessions,
     workspaces: h.workspaces,
     controls: h.controls,
+    ...(h.tmp && h.profileConfig.agentKind === 'chatpage' ? {
+      appPaths: {
+        mediaDir: join(h.tmp.profile, 'media'),
+        secretsFile: join(h.tmp.profile, 'secrets.json'),
+        keystoreSaltFile: join(h.tmp.profile, 'keystore-salt'),
+      },
+    } : {}),
   });
   cleanups.push(() => bridge.disconnect());
 }
@@ -561,6 +705,7 @@ function createFakeLarkChannel(harnessOptions: {
     on(nextHandlers) {
       Object.assign(handlers, nextHandlers);
     },
+    async getAppInfo() { return { ownerId: 'ou_owner' }; },
     async connect() {},
     async disconnect() {},
     async getChatMode() {

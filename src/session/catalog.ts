@@ -5,7 +5,7 @@ import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import type { AgentCapabilityId } from '../agent/capability';
 
-export type CatalogAgentId = AgentCapabilityId;
+export type CatalogAgentId = Exclude<AgentCapabilityId, 'chatpage'>;
 export type SessionCatalogStatus = 'active' | 'archived';
 
 export interface SessionCatalogIdentity {

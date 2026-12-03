@@ -16,6 +16,7 @@ export async function commandSessionCatalogIdentity(input: {
   controls: Controls;
   access: AccessDecision;
 }): Promise<SessionCatalogIdentity | undefined> {
+  if (input.controls.profileConfig.agentKind === 'chatpage') return undefined;
   const requestedCwd =
     input.workspaces.cwdFor(input.scope) ?? input.controls.profileConfig.workspaces.default;
   if (!requestedCwd) return undefined;

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, AgentEvent, AgentRun } from '../agent/types';
+import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../agent/types';
 import { ActiveRuns, type RunHandle } from '../bot/active-runs';
 import { ProcessPool } from '../bot/process-pool';
 import type { RunPolicyAllow } from '../policy/run-policy';
@@ -17,6 +17,7 @@ export interface RunExecutorDeps {
 
 export interface SubmitRunInput {
   scopeId: string;
+  chatpageBinding?: AgentRunOptions['chatpageBinding'];
   policy: RunPolicyAllow;
   sessionId?: string;
   threadId?: string;
@@ -97,6 +98,7 @@ export class RunExecutor {
       runId,
       prompt: input.policy.prompt,
       cwd: input.policy.cwdRealpath,
+      ...(input.chatpageBinding ? { chatpageBinding: input.chatpageBinding } : {}),
       sessionId: input.sessionId,
       threadId: input.threadId,
       model: input.model,

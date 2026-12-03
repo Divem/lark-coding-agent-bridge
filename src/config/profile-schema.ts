@@ -13,7 +13,11 @@ import {
   type PermissionSource,
 } from './permissions';
 
-export type AgentKind = 'claude' | 'codex';
+export type AgentKind = 'claude' | 'codex' | 'chatpage';
+
+export function isAgentKind(value: unknown): value is AgentKind {
+  return value === 'claude' || value === 'codex' || value === 'chatpage';
+}
 export type SandboxMode = CodexSandboxMode;
 export type { AccessMode, PermissionConfig, PermissionSource };
 
@@ -49,6 +53,25 @@ export interface CodexConfig {
   inheritCodexHome?: boolean;
   ignoreUserConfig?: boolean;
   ignoreRules?: boolean;
+}
+
+export interface ChatPageBrowserProfile {
+  browserInstanceId: string;
+  tabId?: number;
+}
+
+export const CHATPAGE_PROFILE_INSTANCE = /^inst-2-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+export interface ChatPageConfig {
+  mode?: 'browser' | 'full';
+  operatorOpenId?: string;
+  workspaceId?: string;
+  runtimeId?: string;
+  clientId?: string;
+  tabId?: number;
+  browserInstanceId?: string;
+  browserProfiles?: Record<string, ChatPageBrowserProfile>;
+  port?: number;
 }
 
 export interface AttachmentConfig {
@@ -160,6 +183,7 @@ export interface ProfileConfig {
   permissions: PermissionConfig;
   permissionSource?: PermissionSource;
   codex?: CodexConfig;
+  chatpage?: ChatPageConfig;
   attachments: AttachmentConfig;
   comments: CommentConfig;
   /** In-meeting agent settings. See {@link MeetingConfig}. */
@@ -204,6 +228,7 @@ export interface CreateDefaultProfileConfigInput {
   sandbox?: Partial<SandboxConfig>;
   permissions?: Partial<PermissionConfig>;
   codex?: CodexConfig;
+  chatpage?: ChatPageConfig;
   secrets?: SecretsConfig;
 }
 
@@ -239,6 +264,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     sandbox?: Partial<SandboxConfig>;
     permissions?: Partial<PermissionConfig>;
     codex?: CodexConfig & { flags?: unknown };
+    chatpage?: unknown;
     attachments?: Partial<AttachmentConfig>;
     comments?: unknown;
     meeting?: unknown;
@@ -248,8 +274,8 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   if (raw.schemaVersion !== 2) {
     throw new Error('profile schemaVersion must be 2');
   }
-  if (raw.agentKind !== 'claude' && raw.agentKind !== 'codex') {
-    throw new Error('agentKind must be claude or codex');
+  if (!isAgentKind(raw.agentKind)) {
+    throw new Error('agentKind must be claude, codex or chatpage');
   }
   const accounts = normalizeAccounts(raw.accounts);
   if (raw.agentKind === 'codex' && !raw.codex) {
@@ -274,7 +300,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   return {
     schemaVersion: 2,
     agentKind: raw.agentKind,
-    mode: raw.mode === 'team' ? 'team' : 'personal',
+    mode: raw.agentKind !== 'chatpage' && raw.mode === 'team' ? 'team' : 'personal',
     accounts,
     ...(raw.secrets ? { secrets: raw.secrets } : {}),
     preferences,
@@ -284,6 +310,9 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     permissions,
     permissionSource,
     ...(raw.codex ? { codex: normalizeCodex(raw.codex) } : {}),
+    ...(raw.agentKind === 'chatpage' && raw.chatpage !== undefined
+      ? { chatpage: normalizeChatPage(raw.chatpage) }
+      : {}),
     attachments: {
       maxCount: numberOr(raw.attachments?.maxCount, 10),
       maxBytes: numberOr(raw.attachments?.maxBytes, 100 * 1024 * 1024),
@@ -296,6 +325,78 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     meeting,
     larkCli,
   };
+}
+
+function normalizeChatPage(input: unknown): ChatPageConfig {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('chatpage configuration must be an object');
+  }
+  const { clientId, tabId, browserInstanceId, browserProfiles, port, mode, operatorOpenId, workspaceId, runtimeId } = input as ChatPageConfig;
+  if (mode !== undefined && mode !== 'browser' && mode !== 'full') {
+    throw new Error('chatpage.mode must be browser or full');
+  }
+  if ((mode === 'full' || operatorOpenId !== undefined) &&
+      (typeof operatorOpenId !== 'string' || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(operatorOpenId))) {
+    throw new Error('chatpage.operatorOpenId must identify the operator in this Feishu application');
+  }
+  if (mode === 'full' && (!clientId || !browserInstanceId)) {
+    throw new Error('full ChatPage delegation requires a dedicated clientId and browserInstanceId');
+  }
+  if (workspaceId !== undefined && (typeof workspaceId !== 'string' || !/^workspace-[a-f0-9]{24}$/.test(workspaceId))) {
+    throw new Error('chatpage.workspaceId must be a workspace ID from ChatPage');
+  }
+  if (runtimeId !== undefined && (typeof runtimeId !== 'string' || !runtimeId.trim() || runtimeId.length > 256)) {
+    throw new Error('chatpage.runtimeId must be a configured ChatPage runtime ID');
+  }
+  if (clientId !== undefined && (typeof clientId !== 'string' || !/^[a-z0-9._-]{1,64}$/i.test(clientId))) {
+    throw new Error('chatpage.clientId must be a paired gateway client ID');
+  }
+  validateChatPageTabId(tabId, 'chatpage.tabId');
+  if (browserInstanceId !== undefined && (typeof browserInstanceId !== 'string' || !/^inst-[a-z0-9-]+$/i.test(browserInstanceId))) {
+    throw new Error('chatpage.browserInstanceId must be a ChatPage browser instance ID');
+  }
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    throw new Error('chatpage.port must be a valid local port');
+  }
+  return {
+    clientId, tabId, browserInstanceId, port, mode, operatorOpenId, workspaceId, runtimeId,
+    ...(browserProfiles !== undefined ? { browserProfiles: normalizeChatPageBrowserProfiles(browserProfiles, browserInstanceId) } : {}),
+  };
+}
+
+function validateChatPageTabId(tabId: unknown, key: string): void {
+  if (tabId !== undefined && (typeof tabId !== 'number' || !Number.isSafeInteger(tabId) || tabId < 0)) {
+    throw new Error(`${key} must be a non-negative integer`);
+  }
+}
+
+function normalizeChatPageBrowserProfiles(input: unknown, defaultId?: string): Record<string, ChatPageBrowserProfile> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('chatpage.browserProfiles must be an object keyed by profile name');
+  }
+  const profiles = Object.entries(input);
+  if (profiles.length && (!defaultId || !CHATPAGE_PROFILE_INSTANCE.test(defaultId))) {
+    throw new Error('chatpage.browserInstanceId must identify the default Profile when using chatpage.browserProfiles');
+  }
+  const instanceIds = new Set([defaultId?.toLowerCase()]);
+  return Object.fromEntries(profiles.map(([name, profile]) => {
+    const key = `chatpage.browserProfiles.${name}`;
+    if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name) || name === 'default') {
+      throw new Error(`${key} must use a lowercase name other than default`);
+    }
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+      throw new Error(`${key} must be an object`);
+    }
+    const { browserInstanceId, tabId } = profile as ChatPageBrowserProfile;
+    if (typeof browserInstanceId !== 'string' || !CHATPAGE_PROFILE_INSTANCE.test(browserInstanceId)) {
+      throw new Error(`${key}.browserInstanceId must be a Gateway API v2 instance ID`);
+    }
+    const id = browserInstanceId.toLowerCase();
+    if (instanceIds.has(id)) throw new Error(`${key}.browserInstanceId is already configured`);
+    instanceIds.add(id);
+    validateChatPageTabId(tabId, `${key}.tabId`);
+    return [name, { browserInstanceId: id, ...(tabId !== undefined ? { tabId } : {}) }];
+  }));
 }
 
 function normalizeAccounts(input: unknown): ProfileConfig['accounts'] {

@@ -1,3 +1,4 @@
+import type { ChatPageTurnBinding } from "./chatpage/continuations";
 import type { AgentAvailability } from './preflight';
 import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissions';
 
@@ -7,6 +8,7 @@ export type AgentEvent =
   | { type: 'system'; sessionId?: string; threadId?: string; cwd?: string; model?: string }
   | { type: 'text'; delta: string }
   | { type: 'final_text'; content: string }
+  | { type: 'chatpage_task'; task: import('./chatpage/adapter').ChatPageTask; browser?: string; browserTarget?: import('./chatpage/adapter').ChatPageBrowserTarget }
   | { type: 'thinking'; delta: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
   | { type: 'tool_result'; id: string; output: string; isError: boolean }
@@ -24,12 +26,13 @@ export type AgentEvent =
       threadId?: string;
       terminationReason: 'normal' | 'interrupted' | 'timeout';
     }
-  | { type: 'error'; message: string; terminationReason: 'failed' | 'interrupted' | 'timeout' };
+  | { type: 'error'; message: string; terminationReason: 'failed' | 'interrupted' | 'timeout'; chatpageRecovery?: 'tab-unavailable' };
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';
 
 export interface AgentRunOptions {
   runId: string;
+  chatpageBinding?: ChatPageTurnBinding;
   prompt: string;
   cwd?: string;
   sessionId?: string;
@@ -50,6 +53,8 @@ export interface AgentRunOptions {
 
 export interface AgentRun {
   readonly runId: string;
+  /** A remote task reports its own outcome after a stop request. */
+  readonly stopRequiresConfirmation?: boolean;
   readonly events: AsyncIterable<AgentEvent>;
   stop(): Promise<void>;
   /**

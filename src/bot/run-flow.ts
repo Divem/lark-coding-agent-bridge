@@ -1,6 +1,6 @@
 import type { AgentCapability } from '../agent/capability';
 import { resolveModelArg } from '../agent/models';
-import type { AgentEvent } from '../agent/types';
+import type { AgentEvent, AgentRunOptions } from '../agent/types';
 import type { ProfileConfig } from '../config/profile-schema';
 import type { AccessDecision } from '../policy/access';
 import {
@@ -25,6 +25,7 @@ export interface StartRunFlowInput {
   scopeId: string;
   scope: ScopeContext;
   prompt: string;
+  chatpageBinding?: AgentRunOptions["chatpageBinding"];
   attachments: AgentAttachment[];
   access: AccessDecision;
   capability: AgentCapability;
@@ -113,7 +114,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   let resumeFrom: string | undefined;
   let sessionId: string | undefined;
   let threadId: string | undefined;
-  if (input.sessionCatalog) {
+  if (input.sessionCatalog && input.capability.agentId !== 'chatpage') {
     const catalogEntry = input.sessionCatalog.activeFor({
       scopeId: input.scopeId,
       agentId: input.capability.agentId,
@@ -141,6 +142,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   try {
     execution = await input.executor.submit({
       scopeId: input.scopeId,
+      ...(input.chatpageBinding ? { chatpageBinding: input.chatpageBinding } : {}),
       policy,
       sessionId,
       threadId,

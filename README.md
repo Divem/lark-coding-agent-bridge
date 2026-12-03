@@ -17,6 +17,28 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 - **Images and files**: send them to the bot directly, and the bridge downloads them locally for the agent.
 - **Interactive cards**: `/help`, `/ws list`, and `/status` return cards with clickable buttons.
 
+## ChatPage gateway
+
+A ChatPage profile forwards the bot owner's direct-message text to the existing local ChatPage external gateway. It reports gateway progress, the final answer, and the outcome of a stop request. Enable the gateway and authorize a dedicated client for `browser:delegate` and `browser:metadata`. Screenshots also require `browser:content`; quick actions require `quick-actions:read` and `quick-actions:run`. Allow the selected test tab's host and use ChatPage 0.123.2 or a build containing the quick-action listing and continuation-target gateway fixes. Copy the target Profile's instance ID from the gateway settings, then set the paired client, instance and tab IDs:
+
+```bash
+pnpm build
+MS_CHATPAGE_CLIENT=lark-chatpage LARK_CHANNEL_CHATPAGE_TAB_ID=42 LARK_CHANNEL_CHATPAGE_INSTANCE_ID=inst-2-00000000-0000-4000-8000-000000000001 \
+  node ./bin/lark-channel-bridge.mjs run --profile chatpage --agent chatpage
+```
+
+For local project tasks, authorize the dedicated client for full ChatPage delegation (`chatpage:delegate-full`) in the target ChatPage Profile. Set `chatpage.mode` to `"full"` and set `operatorOpenId`, `clientId`, and `browserInstanceId` in that Bridge profile. Use the operator's app-scoped `open_id` from an event received by this bot. In Feishu, use `/projects` to list workspaces and `/project <name-or-id>` to select the workspace for the current conversation. New conversations inherit the ChatPage default unless the Bridge profile specifies a `workspaceId`. Existing conversations retain their workspace until explicitly changed. Use `chatpage.mode: "browser"` for browser delegation.
+
+The first text message starts a ChatPage conversation. Follow-up messages use that conversation, even after a Bridge restart. Send a standalone `/new` (case-insensitive) or `开启新会话` to start a fresh conversation with the next message. Send `/resume` to list the bot’s past conversations in this direct message, then `/resume <number>` to make one current. ChatPage desktop conversations are outside this list. Reload the updated ChatPage extension in the selected Profile before restarting the updated Bridge. If task acceptance is uncertain, check the original task on desktop before sending another message. The Bridge keeps the original request ID for reconciliation.
+
+Use `/task` for the current conversation's task card, `/tabs` and `/tab <id>` to select a tab, and `/shot` for a screenshot. `/actions` lists quick actions, `/action <name-or-id>` runs one, and `/pin-action` / `/unpin-action` manage the mobile menu. Quote an old bot reply to continue its conversation, or use `/rename <number> <alias>` to label it. Final answers that could not be confirmed as sent are persisted and retried after reconnect or restart. Use `/resend` to retry them manually, and only use `/resend force` after checking for a missing message beyond Feishu's deduplication window. Use `/status` to check the latest task and `/stop` to request cancellation. See the [Chinese setup guide](./README.zh.md#接入-chatpage) for pairing, saving the profile configuration, and targeting a browser instance.
+
+To switch browsers in the same bot chat, add named targets under `chatpage.browserProfiles`. Each target has a `browserInstanceId` and an optional `tabId`. The top-level instance remains `default`. Enable the gateway and authorize the Bridge client in each target Profile, then restart the Bridge. Send `/profiles` to see the current browser's gateway label, connection status, instance ID suffix, switch commands, and setup steps for adding another Profile. Send `/profile <name>` to start a new conversation in the selected browser. Queued and running tasks keep their original target. Resuming a conversation selects its original Profile, and quoting an old reply uses that Profile for the quoted turn. Use `/tabs` to choose a tab in the selected Profile.
+
+In full delegation mode, text messages use the conversation's project by default. A tab selected with `/tabs` or `/tab <id>` applies to the next text task. If ChatPage rejects the task because the tab is unavailable, the Feishu card lets you pick a new tab or retry the original message using the same project and conversation. Browser delegation continues to use the selected tab for subsequent tasks.
+
+To browse desktop history, reload the updated extension, restart the Bridge, and grant **Read conversation history** to its dedicated client in the target ChatPage Profile. Send `/sessions` in the bot direct message to open a paginated conversation or check an active turn. Use **Follow this turn** to receive a completion or failure summary for that desktop run. Browsing keeps the current `/resume` conversation selected. Revoking the history grant also cancels pending notifications.
+
 ## Prerequisites
 
 - Node.js **>= 20.12.0**

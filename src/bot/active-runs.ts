@@ -77,9 +77,11 @@ export class ActiveRuns {
   interrupt(chatId: string): boolean {
     const h = this.handles.get(chatId);
     if (!h) return false;
-    this.reservations.delete(chatId);
-    h.interrupted = true;
-    this.handles.delete(chatId);
+    if (!h.run.stopRequiresConfirmation) {
+      this.reservations.delete(chatId);
+      h.interrupted = true;
+      this.handles.delete(chatId);
+    }
     void h.run.stop().catch(() => {
       /* stop errors are non-fatal */
     });

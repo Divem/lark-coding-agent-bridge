@@ -1,3 +1,4 @@
+import { ChatPageAdapter } from '../agent/chatpage/adapter';
 import { ClaudeAdapter } from '../agent/claude/adapter';
 import { CodexAdapter } from '../agent/codex/adapter';
 import { AgentPreflightError, type AgentAvailability } from '../agent/preflight';
@@ -20,6 +21,7 @@ export function createRuntimeAgent(
       configPath?: string;
     },
 ): AgentAdapter {
+  if (profileConfig.agentKind === 'chatpage') return new ChatPageAdapter(profileConfig.chatpage);
   const larkChannelConfigPath = appPaths.configPath ?? appPaths.configFile;
   const larkChannel =
     appPaths.rootDir && appPaths.profile

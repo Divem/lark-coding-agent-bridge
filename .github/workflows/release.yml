@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to check out and release (defaults to the triggering ref)
+        required: false
+        type: string
+
+jobs:
+  release:
+    name: Publish and release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          registry-url: https://registry.npmjs.org/
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Test
+        run: pnpm test
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Pack
+        run: npm pack
+
+      - name: Pack source archive
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tar --exclude='./.git' --exclude='./node_modules' --exclude='./dist' \
+              --exclude='./*.tgz' --exclude='./*.tar.gz' \
+              -czf "lark-channel-bridge-${version}-src.tar.gz" .
+
+      - name: Publish to npm
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - id: tag
+        name: Resolve tag name
+        run: echo "name=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        run: gh release create "${{ steps.tag.outputs.name }}" ./*.tgz ./*-src.tar.gz --generate-notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Send packages to Feishu
+        env:
+          LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
+          LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+          LARK_USER_ID: ${{ secrets.LARK_USER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LARK_APP_ID:-}" ] || [ -z "${LARK_APP_SECRET:-}" ] || [ -z "${LARK_USER_ID:-}" ]; then
+            echo "LARK_APP_ID / LARK_APP_SECRET / LARK_USER_ID not configured; skipping Feishu notification."
+            exit 0
+          fi
+          FILE_TGZ="$(ls ./*.tgz)" FILE_SRC="$(ls ./*-src.tar.gz)" node -e '
+            (async () => {
+            const fs = require("fs");
+            const path = require("path");
+            const base = "https://open.feishu.cn/open-apis";
+
+            async function api(url, options, label) {
+              const res = await fetch(base + url, options);
+              const json = await res.json();
+              if (json.code !== 0) throw new Error(`${label} failed: ${JSON.stringify(json)}`);
+              return json;
+            }
+
+            const { tenant_access_token: token } = await api(
+              "/auth/v3/tenant_access_token/internal",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ app_id: process.env.LARK_APP_ID, app_secret: process.env.LARK_APP_SECRET }),
+              },
+              "auth",
+            );
+
+            async function sendFile(filePath) {
+              const form = new FormData();
+              form.append("file_type", "stream");
+              form.append("file_name", path.basename(filePath));
+              form.append("file", new Blob([fs.readFileSync(filePath)]), path.basename(filePath));
+              const { data } = await api("/im/v1/files", {
+                method: "POST",
+                headers: { Authorization: `Bearer ${token}` },
+                body: form,
+              }, `upload ${filePath}`);
+              await api("/im/v1/messages?receive_id_type=open_id", {
+                method: "POST",
+                headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  receive_id: process.env.LARK_USER_ID,
+                  msg_type: "file",
+                  content: JSON.stringify({ file_key: data.file_key }),
+                }),
+              }, `send ${filePath}`);
+              console.log(`Sent ${filePath} to Feishu.`);
+            }
+
+            await sendFile(process.env.FILE_TGZ);
+            await sendFile(process.env.FILE_SRC);
+            })().catch((err) => { console.error(err); process.exit(1); });
+          '

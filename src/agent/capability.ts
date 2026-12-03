@@ -1,13 +1,13 @@
 import type { AccessMode } from '../config/permissions';
-import type { ProfileConfig } from '../config/profile-schema';
+import type { AgentKind, ProfileConfig } from '../config/profile-schema';
 import { BRIDGE_SYSTEM_PROMPT } from './bridge-system-prompt';
 
-export type AgentCapabilityId = 'claude' | 'codex';
-export type AgentSessionKind = 'claude-session' | 'codex-thread';
-export type PromptInjectionMode = 'append-system-prompt' | 'stdin-prefix';
+export type AgentCapabilityId = AgentKind;
+export type AgentSessionKind = 'claude-session' | 'codex-thread' | 'chatpage-task';
+export type PromptInjectionMode = 'append-system-prompt' | 'stdin-prefix' | 'none';
 
-export interface AgentCapability {
-  agentId: AgentCapabilityId;
+export interface AgentCapability<Id extends AgentCapabilityId = AgentCapabilityId> {
+  agentId: Id;
   sessionKind: AgentSessionKind;
   promptInjection: PromptInjectionMode;
   systemPrompt: string;
@@ -21,7 +21,7 @@ export interface AgentCapability {
   };
 }
 
-export function claudeCapability(profile?: Pick<ProfileConfig, 'permissions'>): AgentCapability {
+export function claudeCapability(profile?: Pick<ProfileConfig, 'permissions'>): AgentCapability<'claude'> {
   const maxAccess = profile?.permissions.maxAccess ?? 'full';
   return {
     agentId: 'claude',
@@ -39,7 +39,7 @@ export function claudeCapability(profile?: Pick<ProfileConfig, 'permissions'>): 
   };
 }
 
-export function codexCapability(profile: Pick<ProfileConfig, 'permissions'>): AgentCapability {
+export function codexCapability(profile: Pick<ProfileConfig, 'permissions'>): AgentCapability<'codex'> {
   const maxAccess = profile.permissions.maxAccess;
   return {
     agentId: 'codex',
@@ -55,4 +55,23 @@ export function codexCapability(profile: Pick<ProfileConfig, 'permissions'>): Ag
       maxAccess,
     },
   };
+}
+
+export function capabilityForProfile(profile: Pick<ProfileConfig, 'agentKind' | 'permissions'>): AgentCapability {
+  switch (profile.agentKind) {
+    case 'claude':
+      return claudeCapability(profile);
+    case 'codex':
+      return codexCapability(profile);
+    case 'chatpage':
+      return {
+        agentId: 'chatpage',
+        sessionKind: 'chatpage-task',
+        promptInjection: 'none',
+        systemPrompt: '',
+        supportsNativeHistory: false,
+        callback: { marker: '__bridge_cb', legacyMarkers: [] },
+        permissions: { maxAccess: 'read-only' },
+      };
+  }
 }

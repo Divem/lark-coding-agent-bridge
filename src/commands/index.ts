@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
-import { claudeCapability, codexCapability } from '../agent/capability';
+import { capabilityForProfile } from '../agent/capability';
+import { ChatPageAdapter } from '../agent/chatpage/adapter';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -116,6 +117,7 @@ export interface Controls {
 
 export interface CommandContext {
   channel: LarkChannel;
+  chatpageSummary?: string;
   msg: NormalizedMessage;
   /**
    * Session scope string. For p2p / regular group it equals `msg.chatId`;
@@ -166,6 +168,8 @@ const resumeCandidates = new Map<string, ResumeCandidate>();
 const AUDIT_SAFE_COMMAND_REPLY = '命令已处理。';
 const RESUME_APPLIED_REPLY = '已完成，请继续发送下一条消息。';
 
+const CHATPAGE_UNSUPPORTED_COMMANDS = new Set(['/cd', '/ws', '/resume', '/invite', '/remove', '/meeting']);
+
 const handlers: Record<string, Handler> = {
   '/new': handleNew,
   '/reset': handleNew,
@@ -214,13 +218,19 @@ function isAdminCommand(cmd: string): boolean {
 }
 
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
-  const trimmed = ctx.msg.content.trim();
+  const input = ctx.msg.content.trim();
+  const trimmed = ctx.agent.id === 'chatpage' && input === '进度' ? '/status' : input;
   if (!trimmed.startsWith('/')) return false;
   const parts = trimmed.split(/\s+/);
   const cmd = parts[0] ?? '';
+  if (ctx.agent.id === 'chatpage' && ['/new', '/resume', '/reset'].includes(cmd.toLowerCase())) return false;
   const args = parts.slice(1).join(' ');
   const h = handlers[cmd];
   if (!h) return false;
+  if (ctx.agent.id === 'chatpage' && CHATPAGE_UNSUPPORTED_COMMANDS.has(cmd)) {
+    await reply(ctx, '此命令不适用于 ChatPage 网关任务。发送单聊文本可新建任务，或使用 `/help`。');
+    return true;
+  }
   if (
     isAdminCommand(cmd) &&
     !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok
@@ -247,8 +257,10 @@ export async function runCommandHandler(
   args: string,
   ctx: CommandContext,
 ): Promise<boolean> {
-  const h = handlers[`/${name}`];
+  const command = `/${name}`;
+  const h = handlers[command];
   if (!h) return false;
+  if (ctx.agent.id === 'chatpage' && CHATPAGE_UNSUPPORTED_COMMANDS.has(command)) return true;
   if (
     isAdminCommand(name) &&
     !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok
@@ -323,6 +335,9 @@ function isAbsoluteOrTilde(p: string): boolean {
 }
 
 async function handleNew(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.agent.id === 'chatpage') {
+    return;
+  }
   const trimmed = args.trim();
 
   // /new chat [name]  — spin up a fresh group chat bound to a fresh session
@@ -810,6 +825,10 @@ async function larkCliStatus(ctx: CommandContext): Promise<'app' | 'user-ready' 
 }
 
 async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.agent instanceof ChatPageAdapter) {
+    await reply(ctx, ctx.chatpageSummary ?? ctx.agent.latestTaskSummary() ?? '本次 Bridge 运行中还没有 ChatPage 任务。');
+    return;
+  }
   const cwd = effectiveWorkspaceCwd(ctx);
   const sess = ctx.sessions.getRaw(ctx.scope);
   const isCodex = ctx.controls.profileConfig.agentKind === 'codex';
@@ -859,6 +878,12 @@ async function handleStop(args: string, ctx: CommandContext): Promise<void> {
     targeted: Boolean(targetScope),
     interrupted: ok,
   });
+  if (ctx.agent.id === 'chatpage') {
+    if (!ctx.fromCardAction) {
+      await reply(ctx, ok ? '已请求停止，等待 ChatPage 确认。' : '没有可停止的 ChatPage 任务。');
+    }
+    return;
+  }
   if (targetScope) {
     await reply(
       ctx,
@@ -1127,10 +1152,7 @@ async function handleDoctor(args: string, ctx: CommandContext): Promise<void> {
   }
   doctorLastByOperator.set(rateKey, now);
 
-  const capability =
-    ctx.controls.profileConfig.agentKind === 'codex'
-      ? codexCapability(ctx.controls.profileConfig)
-      : claudeCapability(ctx.controls.profileConfig);
+  const capability = capabilityForProfile(ctx.controls.profileConfig);
   const policy = evaluateRunPolicy({
     scope: {
       source: 'im',
@@ -1332,6 +1354,10 @@ function formatDoctorEchoStatus(echoText: string, state: RunState): string {
 }
 
 async function handleHelp(_args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.agent.id === 'chatpage') {
+    await reply(ctx, '发送文本继续当前 ChatPage 会话。\n\n- `/profiles` 查看浏览器，`/profile <名称>` 切换浏览器并开启新会话\n- `/new` 或「开启新会话」让下一条消息进入新会话\n- `/sessions` 查看桌面会话，可关注本轮并接收完成通知\n- `/resume` 查看机器人委托会话，`/resume <编号>` 切换\n- 引用机器人的旧回复可直接续聊；`/rename <编号> <别名>` 设置会话别名\n- `/projects` 查看工作目录，`/project <名称或 ID>` 绑定项目\n- `/tabs` 选择标签页，`/shot` 查看截图\n- `/actions` 运行快捷动作，`/pin-action <名称>` 加入手机菜单\n- `/task` 查看任务卡，`/resend` 补发待发送结果\n- `进度` 或 `/status` 查看最近任务\n- `/stop` 请求停止当前任务\n- `/config` 配置消息展示');
+    return;
+  }
   const card = helpCard(ctx.agent.displayName);
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
 }

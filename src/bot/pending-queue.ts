@@ -1,12 +1,13 @@
 import type { NormalizedMessage } from '@larksuite/channel';
+import type { ChatPageDispatch } from '../agent/chatpage/continuations';
 import { log } from '../core/logger';
 
 interface PendingEntry {
-  messages: NormalizedMessage[];
+  messages: Array<{ msg: NormalizedMessage; generation?: number; dispatch?: ChatPageDispatch; route?: string }>;
   timer?: NodeJS.Timeout;
 }
 
-export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void;
+export type FlushHandler = (scope: string, batch: NormalizedMessage[], generation?: number, dispatch?: ChatPageDispatch) => void;
 
 /**
  * Per-scope debounce queue. `scope` is the session scope string (typically
@@ -31,16 +32,19 @@ export class PendingQueue {
     this.onFlush = onFlush;
   }
 
-  push(scope: string, msg: NormalizedMessage): number {
+  push(scope: string, msg: NormalizedMessage, generation?: number, dispatch?: ChatPageDispatch): number {
+    const route = dispatch?.actionId || dispatch?.replyTo ? msg.messageId
+      : dispatch?.tab || dispatch?.workspaceId ? JSON.stringify([dispatch.tab, dispatch.workspaceId]) : undefined;
+    const item = { msg, generation, dispatch, route };
     const existing = this.map.get(scope);
     if (existing) {
       if (existing.timer) clearTimeout(existing.timer);
-      existing.messages.push(msg);
+      existing.messages.push(item);
       existing.timer = this.blocked.has(scope) ? undefined : this.armTimer(scope);
       return existing.messages.length;
     }
     this.map.set(scope, {
-      messages: [msg],
+      messages: [item],
       timer: this.blocked.has(scope) ? undefined : this.armTimer(scope),
     });
     return 1;
@@ -51,7 +55,7 @@ export class PendingQueue {
     if (!entry) return [];
     if (entry.timer) clearTimeout(entry.timer);
     this.map.delete(scope);
-    return entry.messages;
+    return entry.messages.map(item => item.msg);
   }
 
   cancelAll(): void {
@@ -92,11 +96,20 @@ export class PendingQueue {
   private flush(scope: string): void {
     const entry = this.map.get(scope);
     if (!entry) return;
-    this.map.delete(scope);
+    const first = entry.messages[0];
+    const generation = first?.generation;
+    const boundary = entry.messages.findIndex(item => item.generation !== generation || item.route !== first?.route);
+    const batch = entry.messages.splice(0, boundary === -1 ? entry.messages.length : boundary);
+    entry.timer = undefined;
+    if (entry.messages.length === 0) this.map.delete(scope);
     try {
-      this.onFlush(scope, entry.messages);
+      this.onFlush(scope, batch.map(item => item.msg), generation, first?.dispatch);
     } catch (err) {
-      log.fail('queue', err, { scope, batchSize: entry.messages.length });
+      log.fail('queue', err, { scope, batchSize: batch.length });
+    } finally {
+      if (this.map.get(scope) === entry && entry.messages.length > 0 && !entry.timer && !this.blocked.has(scope)) {
+        entry.timer = this.armTimer(scope);
+      }
     }
   }
 }

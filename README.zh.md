@@ -17,12 +17,89 @@
 - **图片 / 文件**：直接发给 bot，bridge 下载到本地后交给本机 agent 处理。
 - **卡片按钮**：`/help`、`/ws list`、`/status` 返回可点击的交互卡片。
 
+## 接入 ChatPage
+
+ChatPage profile 把机器人所有者在单聊中发送的文本交给本机 ChatPage 内置 Agent 的外部委托网关。启用流式卡片时可看进度，发送「进度」或 `/status` 可看最近一次 Bridge 任务，`/stop` 会请求 ChatPage 停止。电脑、ChatPage daemon 和目标 Chrome 需要在线，普通 ChatPage 侧栏可以关闭。
+
+1. 在 ChatPage 设置中启用外部工具网关，运行 `ms-chatpage gateway pair --name "Lark ChatPage Bridge" --id lark-chatpage` 配对独立客户端。文本委托需要 `browser:delegate` 和 `browser:metadata`；截图另需 `browser:content`；快捷动作另需 `quick-actions:read` 和 `quick-actions:run`。为测试网页配置允许域名。快捷动作列表与续接时的目标页切换需要 ChatPage 0.123.2 或包含相应网关修复的版本。
+2. 在该 Chrome 中打开一个允许域名的网页，执行 `ms-chatpage browser tabs --client lark-chatpage --json` 查标签页 ID；查询标签页时带上设置页复制的 `--instance <id>`，同时确认 `ms-chatpage browser status --client lark-chatpage --json` 中对应实例在线。
+3. 在本仓库执行 `pnpm install --frozen-lockfile` 和 `pnpm build`。启动以下命令，用飞书扫码创建或选择适合试跑的机器人，然后在单聊里发文本。
+
+```bash
+MS_CHATPAGE_CLIENT=lark-chatpage LARK_CHANNEL_CHATPAGE_TAB_ID=42 LARK_CHANNEL_CHATPAGE_INSTANCE_ID=inst-2-00000000-0000-4000-8000-000000000001 \
+  node ./bin/lark-channel-bridge.mjs run --profile chatpage --agent chatpage
+```
+
+把 `42` 换成实际标签页 ID。后台服务或多实例场景可在 `~/.lark-channel/config.json` 的对应 profile 对象内保存下面的字段，再启动同一个 profile。把示例 ID 换成目标 Profile 的新版实例 ID。机器人始终需要显式实例绑定，目标离线时会提示。目标标签页关闭或 ID 变化时需重新选择。CLI 不在 PATH 时可设置 `LARK_CHANNEL_CHATPAGE_BIN`。
+
+```json
+"chatpage": {
+  "clientId": "lark-chatpage",
+  "tabId": 42,
+  "browserInstanceId": "inst-2-00000000-0000-4000-8000-000000000001",
+  "port": 37831
+}
+```
+
+若希望机器人使用本地项目、命令和 ChatPage 已启用的完整工具集，在 ChatPage 设置的对应客户端授予「完整 ChatPage 委托」。将当前 Bridge Profile 的 `chatpage.mode` 设为 `"full"`，并填写 `chatpage.operatorOpenId`、`clientId` 和 `browserInstanceId`。使用者 ID 取自此飞书应用收到的事件。飞书中用 `/projects` 查看目录，用 `/project <名称或 ID>` 绑定当前会话。新会话默认使用 ChatPage 的默认目录，也可为这个 Bridge Profile 设置 `chatpage.workspaceId`。机器人逐轮以对应客户端查询和停止任务。用 `chatpage.mode: "browser"` 选择浏览器委托。
+
+```json
+"chatpage": {
+  "mode": "full",
+  "operatorOpenId": "ou_example",
+  "clientId": "lark-chatpage",
+  "browserInstanceId": "inst-2-00000000-0000-4000-8000-000000000001"
+}
+```
+
+首次发送文本会创建 ChatPage 委托会话，后续消息默认续接，Bridge 重启后也会读取原绑定。独立发送 `/New`（大小写均可）或「开启新会话」后，下一条任务会进入新会话，桌面仍可查看旧记录。发送 `/resume` 可查看此单聊里机器人建过的会话，发送 `/resume <编号>` 切回，下一条文本沿用原来的上下文。每轮根据当前授权运行，需要审批时在桌面处理。普通桌面会话与尚未建立绑定的旧版委托不会出现在列表中。
+
+### 在飞书查看桌面历史与完成通知
+
+重载支持会话历史的新扩展并重启 Bridge。在目标 Profile 的 ChatPage 网关设置中，为专用 Bridge 客户端勾选「读取会话历史」。然后在本人机器人单聊发送 `/sessions`，打开会话查看分页消息和进度。点「关注本轮」后，该次桌面执行完成或失败时会主动收到摘要。`/profiles` 和 `/profile <名称>` 可切换查询目标，各 Profile 独立授权。
+
+会话浏览保留 `/resume` 的当前委托会话。关闭侧栏后，在线的电脑、Chrome、daemon 和 Bridge 仍可送达通知。短时断线恢复后会核对原回合终态。关闭该客户端的「读取会话历史」可停止查询和待发通知。
+
+### 同一个机器人切换浏览器 Profile
+
+在目标浏览器启用网关并为机器人的客户端授权，然后在本机运行 `lark-channel-bridge profile attach-browser --profile chatpage`。按网关名称和「本浏览器标识」选择实例，核对切换命令与实际目标后确认。替换已有名称时，用 `--keep-old-as <原目标的新名称>` 保留原浏览器和旧会话的绑定。
+
+保留 `chatpage.browserInstanceId` 和 `chatpage.tabId` 作为 `default`，在同一个 `chatpage` 对象中增加 `browserProfiles`。每个名称对应一个网关实例 ID，`tabId` 可选。各浏览器使用同一个 daemon 和 Bridge 客户端，需要分别在 ChatPage 网关里启用并授权该客户端。
+
+```json
+{
+  "clientId": "lark-chatpage",
+  "browserInstanceId": "inst-2-00000000-0000-4000-8000-000000000001",
+  "tabId": 42,
+  "browserProfiles": {
+    "edge": {
+      "browserInstanceId": "inst-2-00000000-0000-4000-8000-000000000002"
+    }
+  }
+}
+```
+
+保存配置并重启 Bridge 后，在机器人单聊发送 `/profiles`。回复会显示当前浏览器的网关名称、网关状态、标识末尾和切换命令，例如 `/profile edge`。切换回执和任务卡会显示实际目标。切换后下一条消息开启新会话，已排队或运行中的任务继续使用原 Profile。`/resume <编号>` 会切回该历史会话的 Profile，引用旧回复可以在原 Profile 续聊并保留当前选择。`/new` 沿用当前 Profile。目标离线时任务会提示离线。
+
+完整委托的普通消息默认沿用会话项目。用 `/tabs` 或 `/tab <ID>` 选中的网页只用于下一条文本任务。网页失效且任务尚未开始时，可以在飞书点「重新选网页」或「仅使用项目继续」，在原会话里重试原消息。附加 Profile 使用各自的 ChatPage 默认项目和运行时，可以用 `/projects` 和 `/project` 指定项目。
+
+手机端命令与操作：
+
+- `/task` 查看当前会话的任务卡；运行中的卡片显示步骤和耗时，可请求停止或继续追问。
+- `/tabs [页码]` 列出可选网页，点击卡片或发送 `/tab <标签页 ID>` 选中。`/tab default` 清除选择。浏览器委托会持续使用选中的网页，清除后恢复 Bridge 配置的默认标签页。`/shot` 回传目标网页的截图。
+- `/actions [页码]` 列出并运行快捷动作；也可发送 `/action <名称或 ID>`。`/pin-action <名称或 ID>` 和 `/unpin-action <名称或 ID>` 管理手机菜单里的固定动作。
+- 引用机器人的旧回复发送文本，可续接那条回复所属的会话；`/rename <会话编号> <别名>` 设置列表别名。
+- `/resend` 补发尚未取得飞书回执的结果。超过飞书去重时限后，先核对聊天是否缺失，再用 `/resend force` 以新标识补发。
+
+如果升级也涉及 ChatPage 网关，先重载目标 Profile 的新版扩展，再重启 Bridge。更换默认浏览器的实例 ID 后，发送 `/profile default` 选择新实例。更换网关客户端后，发送 `/new` 开启新会话。派发结果不确定时 Bridge 会保留原请求记录，请先核对桌面。最终答案发送失败时，Bridge 会保存结果并在重连或重启后补发。
+
 ## 前置条件
 
 - Node.js **>= 20.12.0**
-- 本机至少安装并登录一个 agent：
+- 本机配置至少一个可用的执行后端：
   - Claude Code：`claude`，安装说明：https://docs.anthropic.com/en/docs/claude-code/quickstart
   - Codex CLI：`codex`，安装说明：https://developers.openai.com/codex/cli
+  - ChatPage：`ms-chatpage` 和已配对的外部网关，见上方接入步骤。
 - 一个飞书 / Lark PersonalAgent 应用。首次启动的扫码向导可以帮你创建并绑定。
 
 ## 安装

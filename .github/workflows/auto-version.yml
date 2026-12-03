@@ -1,0 +1,96 @@
+name: Auto Version
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: auto-version-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Bump version from conventional commits
+    if: "!contains(github.event.head_commit.message, 'chore(release):')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+
+    steps:
+      - name: Checkout (full history for tag comparison)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - id: bump
+        name: Determine bump and create version commit + tag
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          last_tag=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$last_tag" ]; then range="$last_tag..HEAD"; else range="HEAD"; fi
+          log=$(git log --format='%s%n%b' "$range")
+
+          if echo "$log" | grep -qE '^[a-z]+(\([^)]*\))?!:|BREAKING CHANGE'; then
+            bump=major
+            # While 0.x, breaking changes only bump minor (see CONTRIBUTING.md).
+            if [ "$(node -p "require('./package.json').version.split('.')[0]")" = "0" ]; then
+              bump=minor
+            fi
+          elif echo "$log" | grep -qE '^feat(\([^)]*\))?:'; then
+            bump=minor
+          elif echo "$log" | grep -qE '^fix(\([^)]*\))?:'; then
+            bump=patch
+          else
+            echo "No feat/fix/breaking commits since ${last_tag:-initial}; skipping release."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          new_version=$(npm version "$bump" --no-git-tag-version)
+
+          # Generate the CHANGELOG section for this release from commit subjects.
+          NEW_VERSION="$new_version" LOG="$(git log --format='%s' "$range")" node -e '
+            const fs = require("fs");
+            const groups = { Features: [], "Bug Fixes": [], "Other Changes": [] };
+            for (const s of process.env.LOG.split("\n").filter(Boolean)) {
+              if (/^chore\(release\):/.test(s)) continue;
+              if (/^feat(\([^)]*\))?!?:/.test(s)) groups.Features.push(s);
+              else if (/^fix(\([^)]*\))?!?:/.test(s)) groups["Bug Fixes"].push(s);
+              else groups["Other Changes"].push(s);
+            }
+            let section = `## [${process.env.NEW_VERSION.replace(/^v/, "")}] - ${new Date().toISOString().slice(0, 10)}\n\n`;
+            for (const [name, items] of Object.entries(groups)) {
+              if (!items.length) continue;
+              section += `### ${name}\n\n${items.map((i) => `- ${i}`).join("\n")}\n\n`;
+            }
+            const file = "CHANGELOG.md";
+            let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "# Changelog\n\n## [Unreleased]\n";
+            text = text.replace("## [Unreleased]", `## [Unreleased]\n\n${section.trimEnd()}`);
+            fs.writeFileSync(file, text);
+          '
+
+          git add package.json CHANGELOG.md
+          git commit -m "chore(release): $new_version"
+          git tag "$new_version"
+          git push --follow-tags origin "HEAD:${{ github.ref_name }}"
+          echo "tag=$new_version" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Release
+    needs: bump
+    if: needs.bump.outputs.tag != ''
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.bump.outputs.tag }}
+    secrets: inherit

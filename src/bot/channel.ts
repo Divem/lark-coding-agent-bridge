@@ -5,7 +5,10 @@ import type {
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { dirname, join } from 'node:path';
-import { claudeCapability, codexCapability } from '../agent/capability';
+import { ChatPageContinuations, parseChatPageSessionCommand, type ChatPageDispatch } from '../agent/chatpage/continuations';
+import { ChatPageAdapter } from '../agent/chatpage/adapter';
+import { resolveAppPaths } from '../config/app-paths';
+import { capabilityForProfile } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
 import {
   buildAgentPrompt,
@@ -56,6 +59,7 @@ import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
+import { ChatPageMobile } from './chatpage-mobile';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
@@ -184,6 +188,15 @@ export interface StartChannelDeps {
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
   const { cfg, agent, sessions, sessionCatalog, workspaces, controls } = deps;
   const activeRuns = new ActiveRuns();
+  const continuations = controls.profileConfig.agentKind === 'chatpage'
+    ? new ChatPageContinuations(join(
+      deps.appPaths?.mediaDir ? dirname(deps.appPaths.mediaDir) : resolveAppPaths({ profile: controls.profile }).profileDir,
+      'chatpage-continuations.json',
+    )) : undefined;
+  await continuations?.load();
+  const continuationScope = (msg: Pick<NormalizedMessage, 'chatId' | 'senderId'>) =>
+    JSON.stringify([controls.profile, cfg.accounts.app.tenant, cfg.accounts.app.id, msg.chatId, msg.senderId]);
+  let chatpageIntake = Promise.resolve();
   // ChatModeCache stays per-bridge-instance — invalidated on restart along
   // with everything else. Topic-mode chats only need one chat.get() call ever.
   const chatModeCache = new ChatModeCache();
@@ -271,13 +284,26 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const channel = createLarkChannel(opts);
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
+  const mobile = continuations && agent instanceof ChatPageAdapter
+    ? new ChatPageMobile(channel, agent, continuations, activeRuns, scope => {
+        const [, , , chatId, senderId] = JSON.parse(scope) as string[];
+        if (!chatId?.startsWith('oc_') || !senderId || continuationScope({ chatId, senderId }) !== scope ||
+            !canUseDm(controls.profileConfig, controls, senderId).ok) return;
+        return chatId;
+      })
+    : undefined;
+
 
   // Pending → run handoff: while a run is active on a chat, block its pending
   // queue so messages keep accumulating without flushing. When the run ends,
   // unblock arms a fresh quiet-window timer. Net effect: at most one run per
   // chat in flight, and everything sent during a run merges into the next
   // batch (only flushed once 600ms of silence has passed *after* the run).
-  const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
+  const pending = new PendingQueue(DEBOUNCE_MS, (scope, messages, generation, dispatch) => {
+    const batch = continuations
+      ? [...new Map(messages.filter(msg => !continuations.hasMessage(continuationScope(msg), msg.messageId))
+          .map(msg => [msg.messageId, msg])).values()]
+      : messages;
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
@@ -319,6 +345,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           lastRunModelByScope,
           scope,
           mode,
+          chatpageBinding: continuations?.turn(continuationScope(firstMsg), generation ?? 0, batch.map(msg => msg.messageId), dispatch),
+          chatpageMobile: mobile && { publisher: mobile, scope: continuationScope(firstMsg), generation: generation ?? 0, replyTo: dispatch?.replyTo },
         });
       } catch (err) {
         log.fail('flush', err);
@@ -334,28 +362,44 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   channel.on({
     message: async (msg) => {
-      await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
+      const receive = () => withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
-          channel,
-          agent,
-          sessions,
-          sessionCatalog,
-          workspaces,
-          activeRuns,
-          pending,
-          msg,
-          controls,
-          chatModeCache,
-          logThreadModeOverride,
-          executor,
-          pool,
+          channel, agent, sessions, sessionCatalog, workspaces, activeRuns, pending, msg, controls,
+          chatModeCache, logThreadModeOverride, executor, pool,
+          continuations,
+          mobile,
+          chatpageScope: continuations ? continuationScope(msg) : undefined,
         }),
       ).catch((err) => log.fail('intake', err));
+      if (!continuations) await receive();
+      else {
+        chatpageIntake = chatpageIntake.then(receive);
+        await chatpageIntake;
+      }
     },
     reject: (evt) => {
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
+      if (agent.id === 'chatpage' && (
+        !canUseDm(controls.profileConfig, controls, evt.operator.openId).ok ||
+        (await chatModeCache.resolve(channel, evt.chatId)) !== 'p2p'
+      )) return;
+      if (mobile && continuations && (evt.action.value as { chatpage?: unknown } | undefined)?.chatpage) {
+        const { chatId, operator: { openId: senderId } } = evt;
+        if (!canUseDm(controls.profileConfig, controls, senderId).ok) return;
+        const scope = continuationScope({ chatId, senderId });
+        chatpageIntake = chatpageIntake.then(() => mobile.callback(evt, scope, (message, dispatch, originalGeneration) => {
+          if (continuations.hasMessage(scope, message.messageId)) return;
+          const current = continuations.generation(scope);
+          const generation = originalGeneration ?? current;
+          if (generation === current) continuations.markQueued(scope, generation);
+          pending.push(chatId, message, generation, originalGeneration === undefined
+            ? { ...dispatch, workspaceId: continuations.selectedWorkspace(scope, generation) }
+            : dispatch);
+        })).catch(error => log.fail('chatpage-card-action', error));
+        return;
+      }
       await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         await handleCardAction({
           channel,
@@ -376,6 +420,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       }).catch((err) => log.fail('cardAction', err));
     },
     comment: async (evt) => {
+      if (agent.id === 'chatpage') return;
       await withTrace({ chatId: 'comment' }, async () => {
         await handleCommentMention({
           channel,
@@ -408,6 +453,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         log.info('ws', 'reconnected');
       }
       consecutiveReconnects = 0;
+      mobile?.recover();
     },
     // Classify common WS errors into the `network` phase so /doctor and grep
     // can find them without scanning generic `ws.fail` entries.
@@ -431,7 +477,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // botOpenId getter is resolved by then.
   const meetingConfig = () => controls.profileConfig.meeting;
   let meetingManager: MeetingManager | undefined;
-  if (meetingConfig().enabled) {
+  if (agent.id !== 'chatpage' && meetingConfig().enabled) {
     meetingManager = new MeetingManager({
       client: channel.rawClient as unknown as VcRequestClient,
       config: meetingConfig,
@@ -472,6 +518,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     appId: cfg.accounts.app.id,
   });
   await ownerRefresh.start();
+  mobile?.recover();
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
 
   const identity = channel.botIdentity;
@@ -479,7 +526,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // prompt can state "this open_id is you" with the real value. Covers both
   // initial start and credential-swap reconnects (both go through here).
   if (identity?.openId) {
-    agent.setBotIdentity?.({
+    deps.agent.setBotIdentity?.({
       openId: identity.openId,
       ...(identity.name ? { name: identity.name } : {}),
     });
@@ -513,6 +560,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       ownerRefresh.stop();
       knownChatsRefresh.stop();
       keepalive.stop();
+      const closeMobile = mobile?.close();
       // Stop meeting timers but stay in the meetings: /reconnect tears the
       // channel down and rebuilds it, and auto-leaving every meeting on a
       // reconnect would be surprising.
@@ -524,6 +572,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         activeRuns.stopAll(),
         sessions.flush(),
         sessionCatalog?.flush(),
+        closeMobile,
         callbackNonceStore?.flush(),
         workspaces.flush(),
       ]);
@@ -625,6 +674,9 @@ interface IntakeDeps {
   logThreadModeOverride: LogThreadModeOverride;
   executor: RunExecutor;
   pool: ProcessPool;
+  continuations?: ChatPageContinuations;
+  mobile?: ChatPageMobile;
+  chatpageScope?: string;
 }
 
 type LogThreadModeOverride = (input: {
@@ -648,7 +700,13 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     logThreadModeOverride,
     executor,
     pool,
+    continuations,
+    mobile,
+    chatpageScope,
   } = deps;
+  if (controls.profileConfig.agentKind === 'chatpage' && (
+    msg.chatType !== 'p2p' || !canUseDm(controls.profileConfig, controls, msg.senderId).ok
+  )) return;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
@@ -755,6 +813,65 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  if (continuations && chatpageScope) {
+    if (continuations.hasMessage(chatpageScope, emsg.messageId)) return;
+    const enqueue = (message: NormalizedMessage, dispatch?: ChatPageDispatch) => {
+      const current = continuations.generation(chatpageScope);
+      const quoted = message.replyToMessageId
+        ? continuations.repliedGeneration(chatpageScope, message.replyToMessageId)
+        : undefined;
+      if (quoted === undefined || quoted === current) continuations.markQueued(chatpageScope, current);
+      const generation = quoted ?? current;
+      pending.push(scope, message, generation, {
+        ...dispatch,
+        workspaceId: continuations.selectedWorkspace(chatpageScope, generation),
+      });
+    };
+    if (await mobile?.command(emsg, chatpageScope, enqueue)) return;
+    const sessionCommand = parseChatPageSessionCommand(emsg);
+    if (sessionCommand) {
+      let reply: string | undefined;
+      try {
+        switch (sessionCommand.type) {
+          case 'new':
+            if (await continuations.switchSession(chatpageScope, emsg.messageId)) {
+              reply = '下一条消息将开启新会话。已收到的任务仍在原会话中处理。';
+            }
+            break;
+          case 'list':
+            reply = continuations.listSessions(chatpageScope, sessionCommand.page, instanceId =>
+              agent instanceof ChatPageAdapter ? agent.browserProfileName(instanceId) : instanceId);
+            break;
+          case 'resume': {
+            const result = await continuations.resumeSession(chatpageScope, emsg.messageId, sessionCommand.number);
+            if (result === 'resumed') {
+              const profile = agent instanceof ChatPageAdapter
+                ? `（${agent.browserProfileName(mobile?.selectedBrowser(chatpageScope))}）` : '';
+              reply = `下一条消息将继续会话 ${sessionCommand.number}${profile}。已收到的任务仍在原会话中处理。`;
+            }
+            if (result === 'missing') reply = '找不到这个会话编号。发送 /resume 查看可选会话。';
+            break;
+          }
+          case 'usage':
+            reply = '发送 /resume 查看会话，或发送 /resume <编号> 切换。';
+            break;
+        }
+      } catch (error) {
+        log.fail('chatpage-session-command', error);
+        reply = '暂时无法读取或保存会话，请稍后重试。';
+      }
+      if (reply) await channel.send(emsg.chatId, { text: reply }, { replyTo: emsg.messageId });
+      return;
+    }
+    const quoted = emsg.replyToMessageId
+      ? continuations.repliedGeneration(chatpageScope, emsg.replyToMessageId)
+      : undefined;
+    if (emsg.rawContentType === 'text' && !emsg.resources.length && quoted !== undefined) {
+      enqueue(emsg, { tab: await mobile?.takeTaskTab(chatpageScope, quoted) });
+      return;
+    }
+  }
+
   const handled = await tryHandleCommand({
     channel,
     msg: emsg,
@@ -776,14 +893,35 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     runExecutor: executor,
     processPool: pool,
     controls,
+    chatpageSummary: continuations && chatpageScope
+      ? (() => {
+          const active = activeRuns.get(scope);
+          if (!(agent instanceof ChatPageAdapter)) return continuations.summary(chatpageScope) ?? '还没有已确认的 ChatPage 任务。';
+          const live = active ? agent.latestTaskSummary(active.run.runId, true) : undefined;
+          const summary = live ?? continuations.summary(chatpageScope, id => agent.browserProfileName(id)) ?? '还没有已确认的 ChatPage 任务。';
+          const profile = agent.browserProfileName(mobile?.selectedBrowser(chatpageScope));
+          return `当前选择的浏览器 Profile：${profile}\n${summary}`;
+        })()
+      : undefined,
   });
   if (handled) {
-    const dropped = pending.cancel(scope);
+    const dropped = continuations ? [] : pending.cancel(scope);
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
   }
 
-  const size = pending.push(scope, emsg);
+  const generation = continuations && chatpageScope ? continuations.generation(chatpageScope) : undefined;
+  const isTextTask = emsg.rawContentType === 'text' && !emsg.resources.length;
+  if (generation !== undefined && chatpageScope && isTextTask) {
+    continuations?.markQueued(chatpageScope, generation);
+  }
+  const dispatch = continuations && chatpageScope
+    ? {
+        tab: isTextTask ? await mobile?.takeTaskTab(chatpageScope, generation) : undefined,
+        workspaceId: continuations.selectedWorkspace(chatpageScope, generation ?? 0),
+      }
+    : undefined;
+  const size = pending.push(scope, emsg, generation, dispatch);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
 
@@ -801,6 +939,8 @@ interface RunBatchDeps {
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
   scope: string;
+  chatpageBinding?: import("../agent/chatpage/continuations").ChatPageTurnBinding;
+  chatpageMobile?: { publisher: ChatPageMobile; scope: string; generation: number; replyTo?: string };
   mode: ChatMode;
 }
 
@@ -828,6 +968,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
   const chatId = firstMsg.chatId;
   const threadId = firstMsg.threadId;
+
+  if (controls.profileConfig.agentKind === 'chatpage' && batch.some((message) =>
+    message.rawContentType !== 'text' || message.resources.length ||
+    message.chatType !== 'p2p' || !canUseDm(controls.profileConfig, controls, message.senderId).ok
+  )) {
+    await channel.send(chatId, { markdown: 'ChatPage Bridge 仅接受机器人所有者的单聊文本任务。' }, { replyTo: lastMsg.messageId });
+    return;
+  }
 
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
@@ -859,7 +1007,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ),
   ];
   const quotes: QuotedContext[] = [];
-  for (const targetId of quoteTargets) {
+  for (const targetId of controls.profileConfig.agentKind === 'chatpage' ? [] : quoteTargets) {
     const q = await fetchQuotedContext(channel, targetId);
     if (q) {
       quotes.push(q);
@@ -878,7 +1026,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // the user is pointing at. An already-engaged topic keeps that history in its
   // resumed session, so we skip the fetch there.
   let topicContext: QuotedContext[] = [];
-  if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
+  if (controls.profileConfig.agentKind !== 'chatpage' && mode === 'topic' && threadId && !sessions.getRaw(scope)) {
     const exclude = new Set([...batchIds, ...quoteTargets]);
     topicContext = await fetchTopicContext(channel, threadId, {
       maxMessages: 40,
@@ -914,14 +1062,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       ]
     : undefined;
 
-  const prompt = buildPrompt(
-    batch,
-    attachments,
-    quotes,
-    topicContext,
-    channel.botIdentity,
-    extraInstructions,
-  );
+  const prompt = agentKind === 'chatpage'
+    ? batch.map((message) => message.content).join('\n\n')
+    : buildPrompt(batch, attachments, quotes, topicContext, channel.botIdentity, extraInstructions);
   log.info('prompt', 'built', {
     promptChars: prompt.length,
     quotes: quotes.length,
@@ -933,7 +1076,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // user's message. Otherwise the SDK posts at top level and the user's
   // topic discussion breaks visually.
   const sendOpts = {
-    replyTo: lastMsg.messageId,
+    replyTo: deps.chatpageMobile?.replyTo ?? lastMsg.messageId,
     ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
   };
   log.info('flush', 'reply-target', {
@@ -955,10 +1098,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     actorId: firstMsg.senderId,
     ...(threadId ? { threadId } : {}),
   };
-  const capability =
-    controls.profileConfig.agentKind === 'codex'
-      ? codexCapability(controls.profileConfig)
-      : claudeCapability(controls.profileConfig);
+  const capability = capabilityForProfile(controls.profileConfig);
   const flow = await startRunFlow({
     scopeId: scope,
     scope: scopeContext,
@@ -967,6 +1107,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     access: accessDecision,
     capability,
     profileConfig: controls.profileConfig,
+    chatpageBinding: deps.chatpageBinding,
     sessions,
     sessionCatalog,
     workspaces,
@@ -1071,9 +1212,29 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // Add a "Typing" reaction to the triggering message as an instant ack, but
   // never let that outbound API call block agent event draining.
   const reactionPromise =
-    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
+    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, sendOpts.replyTo);
 
   try {
+    if (deps.chatpageMobile) {
+      const { publisher, scope: bindingScope, generation } = deps.chatpageMobile;
+      const task = publisher.task({
+        scope: bindingScope, generation, chatId, runScope: scope, runId: execution.runId,
+        replyTo: sendOpts.replyTo, showCard: replyMode !== 'text',
+        message: { ...lastMsg, content: prompt },
+        workspaceId: deps.chatpageBinding?.dispatch?.workspaceId,
+      });
+      let answer: string | undefined;
+      async function* observe() {
+        for await (const event of eventStream) {
+          task.observe(event);
+          if (event.type === 'final_text') answer = event.content;
+          yield event;
+        }
+      }
+      const state = await processAgentStream(handle, observe(), scope, idleTimeoutMs, recordSession, async () => {});
+      await task.deliver(answer ?? renderText(state));
+      return;
+    }
     if (cotEnabled) {
       const cotPublisher = new CotPublisher({
         client: cotClient,
@@ -1286,7 +1447,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
-    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
+    scheduleWorkingReactionCleanup(channel, sendOpts.replyTo, reactionPromise);
   }
 }
 
@@ -1581,8 +1742,10 @@ async function processAgentStream(
     timer = undefined;
     if (inFlightTools.size > 0) return;
     timer = setTimeout(() => {
-      idleFired = true;
-      handle.interrupted = true;
+      if (!handle.run.stopRequiresConfirmation) {
+        idleFired = true;
+        handle.interrupted = true;
+      }
       log.warn('agent', 'idle-timeout', { scope, idleTimeoutMs });
       void handle.run.stop().catch(() => {
         /* stop errors are non-fatal */

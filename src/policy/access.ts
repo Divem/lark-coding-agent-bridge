@@ -35,6 +35,12 @@ export function canUseDm(
   controls: RuntimeControls,
   senderId: string,
 ): AccessDecision {
+  if (profile.agentKind === 'chatpage') {
+    const operator = profile.chatpage?.operatorOpenId;
+    if (operator) return operator === senderId ? allow('allowed-user') : deny('denied-user');
+    if (profile.chatpage?.mode === 'full') return deny('denied-user');
+    return isCreator(controls, senderId) ? allow('owner') : deny('denied-user');
+  }
   if (isCreator(controls, senderId)) return allow('owner');
   // Team mode opens up *usage* to everyone — no allowlist gating. Admin
   // commands stay owner/admin-gated via canRunAdminCommand (unchanged).
