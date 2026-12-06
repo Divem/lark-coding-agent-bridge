@@ -117,7 +117,8 @@ export interface Controls {
 
 export interface CommandContext {
   channel: LarkChannel;
-  chatpageSummary?: string;
+  /** /status 用；字符串直接展示，函数在命令触发时才求值（可含一次网关查询）。 */
+  chatpageSummary?: string | (() => Promise<string>);
   msg: NormalizedMessage;
   /**
    * Session scope string. For p2p / regular group it equals `msg.chatId`;
@@ -826,7 +827,10 @@ async function larkCliStatus(ctx: CommandContext): Promise<'app' | 'user-ready' 
 
 async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
   if (ctx.agent instanceof ChatPageAdapter) {
-    await reply(ctx, ctx.chatpageSummary ?? ctx.agent.latestTaskSummary() ?? '本次 Bridge 运行中还没有 ChatPage 任务。');
+    const summary = typeof ctx.chatpageSummary === 'function'
+      ? await ctx.chatpageSummary().catch(() => undefined)
+      : ctx.chatpageSummary;
+    await reply(ctx, summary ?? ctx.agent.latestTaskSummary() ?? '本次 Bridge 运行中还没有 ChatPage 任务。');
     return;
   }
   const cwd = effectiveWorkspaceCwd(ctx);

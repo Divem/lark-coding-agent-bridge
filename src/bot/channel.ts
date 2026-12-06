@@ -894,14 +894,22 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     processPool: pool,
     controls,
     chatpageSummary: continuations && chatpageScope
-      ? (() => {
+      ? async () => {
           const active = activeRuns.get(scope);
           if (!(agent instanceof ChatPageAdapter)) return continuations.summary(chatpageScope) ?? '还没有已确认的 ChatPage 任务。';
           const live = active ? agent.latestTaskSummary(active.run.runId, true) : undefined;
           const summary = live ?? continuations.summary(chatpageScope, id => agent.browserProfileName(id)) ?? '还没有已确认的 ChatPage 任务。';
           const profile = agent.browserProfileName(mobile?.selectedBrowser(chatpageScope));
-          return `当前选择的浏览器 Profile：${profile}\n${summary}`;
-        })()
+          const lines = [`当前选择的浏览器 Profile：${profile}`, summary];
+          const conversationId = continuations.currentConversationId(chatpageScope);
+          const instanceId = mobile?.selectedBrowser(chatpageScope);
+          if (conversationId && instanceId) {
+            // 忙闲来自真实会话运行态，能暴露委托记录看不到的桌面侧占用；查询失败就不加这一行。
+            const turn = await agent.conversationTurnSummary(instanceId, conversationId).catch(() => undefined);
+            if (turn) lines.push(turn);
+          }
+          return lines.join('\n');
+        }
       : undefined,
   });
   if (handled) {

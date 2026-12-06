@@ -239,6 +239,12 @@ export class ChatPageContinuations {
     return alias ? `会话 ${source + 1} · ${alias}` : `会话 ${source + 1}`;
   }
 
+  /** 当前代际绑定的 ChatPage 会话 id；没有已确认的会话时为 undefined。 */
+  currentConversationId(scope: string): string | undefined {
+    const binding = this.data[scope];
+    return binding?.generations[sourceGeneration(binding, binding.generation)]?.conversationId;
+  }
+
   async renameSession(scope: string, number: number, alias: string): Promise<boolean> {
     return this.mutate(scope, binding => {
       const entry = binding.generations[number - 1];

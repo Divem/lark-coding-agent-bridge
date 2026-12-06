@@ -198,7 +198,12 @@ export class ChatPageMobile {
         case 'task': {
           const current = this.sessions.summary(scope, id => this.agent.browserProfileName(id)) ?? '还没有已确认的任务。';
           const profile = this.agent.browserProfileName(instanceId);
-          await this.channel.send(msg.chatId, { card: card('ChatPage 任务', [plain(`当前浏览器 Profile：${profile}`), plain(current)]) }, { replyTo: msg.messageId });
+          const conversationId = this.sessions.currentConversationId(scope);
+          const turn = conversationId && instanceId
+            ? await this.agent.conversationTurnSummary(instanceId, conversationId).catch(() => undefined)
+            : undefined;
+          const lines = [`当前浏览器 Profile：${profile}`, current, ...(turn ? [turn] : [])];
+          await this.channel.send(msg.chatId, { card: card('ChatPage 任务', lines.map(line => plain(line))) }, { replyTo: msg.messageId });
           break;
         }
         case 'resend': {

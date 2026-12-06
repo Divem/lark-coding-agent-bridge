@@ -21,3 +21,6 @@ web/dist/
 # Local maintenance scripts are not part of the package
 scripts/
 tests-smoke/
+
+# 本地发布产物不入库
+lark-channel-bridge-*

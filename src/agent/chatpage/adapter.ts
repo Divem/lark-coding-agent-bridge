@@ -116,7 +116,7 @@ const EXPLICIT_REJECTIONS = new Set([
 ]);
 
 export class GatewayError extends Error {
-  constructor(readonly code: string) {
+  constructor(readonly code: string, readonly rawMessage?: string, readonly detail?: string) {
     super(code);
   }
 }
@@ -463,6 +463,19 @@ export class ChatPageAdapter implements AgentAdapter {
     return readHistoryPage(result, request);
   }
 
+  /**
+   * 会话当前轮次的一句话状态（含桌面端发起的轮次）。取自真实会话运行态，
+   * 委托记录看不到的「桌面占用」从这里暴露。查询失败返回 undefined，调用方按无此行处理。
+   */
+  async conversationTurnSummary(instanceId: string, conversationId: string): Promise<string | undefined> {
+    const page = await this.sessionHistory(instanceId, { action: 'detail', conversationId });
+    const turn = page.turn;
+    if (!turn) return undefined;
+    const label = CHATPAGE_HISTORY_STATUS[turn.status] ?? turn.status;
+    const steps = turn.steps > 0 ? `，已记录 ${turn.steps} 个工具步骤` : '';
+    return `会话当前轮次：${label}${steps}`;
+  }
+
   async listQuickActions(instanceId?: string): Promise<{ id: string; label: string }[]> {
     const { connection } = await this.resolveTarget(instanceId);
     const result = await this.call(['call', 'browser_list_quick_actions', '--args-json', '{}'], connection);
@@ -612,7 +625,9 @@ export class ChatPageAdapter implements AgentAdapter {
           const response = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> | null;
           if (!response || typeof response !== 'object' || Array.isArray(response)) throw new GatewayError('INVALID_RESPONSE');
           if (response.ok === false || code !== 0) {
-            throw new GatewayError(typeof response.code === 'string' ? response.code : 'CALL_FAILED');
+            const rawMessage = typeof response.message === 'string' && response.message.trim() ? response.message.trim() : undefined;
+            const detail = typeof response.detail === 'string' && response.detail.trim() ? response.detail.trim() : undefined;
+            throw new GatewayError(typeof response.code === 'string' ? response.code : 'CALL_FAILED', rawMessage, detail);
           }
           resolve(response);
         } catch (error) {
@@ -735,6 +750,28 @@ async function waitForPoll(ms: number, stop: AbortSignal): Promise<void> {
   }
 }
 
+/** ChatPage 委托拒绝原因键（DELEGATE_NOT_ACCEPTED 的 error.detail）→ 面向用户的处置提示。 */
+const DELEGATE_DETAIL_HINTS: Record<string, string> = {
+  'turn-running': '该会话正在执行任务（可能是桌面端发起的轮次），等它结束后再发。',
+  'turn-waiting': '该会话有等待处理的审批或追问，请先在 ChatPage 处理。',
+  'turn-stopping': '该会话正在停止上一轮任务，稍后再发。',
+  'queued-input': '该会话有排队中的输入，等队列消化后再发。',
+  'compaction': '该会话正在压缩上下文，结束后再发。',
+  'title': '该会话正在生成标题，稍后再发。',
+  'preparation': '该会话正在准备发送或读取网页资源，稍后再发。',
+  'recovery': '该会话正在恢复或排空中，稍后再发。',
+  'cli-work': '该会话的原生 Agent 会话还有未收口的工作，稍后再发。',
+  'lease': '该会话刚被其他操作占用，稍后再发。',
+  'conversation-busy': '该会话正被占用（执行、排队或写回结果），稍后再发；可到 ChatPage 桌面核对该会话状态。',
+  'concurrency-limit': 'ChatPage 并发会话已达上限（10，含等审批的会话），结束或停止部分任务后再发。',
+  'native-not-accepted': '原生 Agent 未受理本轮，请检查该机的 CLI/daemon 状态或会话是否空闲。',
+  'native-resources-not-ready': '原生 Agent 资源未就绪（12 秒超时），请稍后重试或检查该机 daemon。',
+  'checkpoint-not-accepted': '任务在输入检查点未被受理，请稍后重试。',
+  'identity-changed': '会话身份在提交过程中发生变化，请稍后重试。',
+  'already-exists': '目标会话已存在，不能按新会话重新创建。',
+  'storage': '受理记录写入失败：为避免重复执行，本轮未受理，请稍后重试。',
+};
+
 export function describeChatPageError(error: unknown): string {
   if (!(error instanceof GatewayError)) return error instanceof Error ? error.message : 'ChatPage 网关调用失败。';
   switch (error.code) {
@@ -779,13 +816,19 @@ export function describeChatPageError(error: unknown): string {
     case 'DELEGATE_SESSION_FORBIDDEN':
     case 'DELEGATE_SESSION_MISSING':
       return '原 ChatPage 会话已不可续接。发送 /resume 选择其他会话，或使用 /new 开启新会话。';
-    case 'DELEGATE_NOT_ACCEPTED':
-      return 'ChatPage 未能受理本轮，请确认会话没有其他正在执行的任务后再试。';
+    case 'DELEGATE_NOT_ACCEPTED': {
+      const hint = error.detail ? DELEGATE_DETAIL_HINTS[error.detail] : undefined;
+      if (hint) return `ChatPage 未能受理本轮：${hint}`;
+      const reason = error.rawMessage?.trim();
+      return reason ? `ChatPage 未能受理本轮：${reason}` : 'ChatPage 未能受理本轮，请确认会话没有其他正在执行的任务后再试。';
+    }
     case 'APPROVAL_REQUIRED':
       return '请在 ChatPage 桌面处理审批，并核对任务状态。';
     case 'TOOL_ABORTED':
       return 'ChatPage 无法查询此任务，任务可能已过期或扩展已重启。';
-    default:
-      return `ChatPage 网关调用失败（${error.code}）。`;
+    default: {
+      const reason = error.rawMessage?.trim();
+      return `ChatPage 网关调用失败（${error.code}）。${reason ? `原因：${reason}` : ''}`;
+    }
   }
 }
