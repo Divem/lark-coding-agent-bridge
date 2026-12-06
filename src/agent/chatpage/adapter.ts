@@ -476,6 +476,15 @@ export class ChatPageAdapter implements AgentAdapter {
     return `会话当前轮次：${label}${steps}`;
   }
 
+  /**
+   * 一次 list 查询取回最近会话的 conversationId → 标题映射，供 /resume 列表展示会话名。
+   * 未授权历史或目标离线时抛错，由调用方兜底为缓存标题或会话序号。
+   */
+  async sessionTitles(instanceId: string): Promise<Record<string, string>> {
+    const page = await this.sessionHistory(instanceId, { action: 'list' });
+    return Object.fromEntries((page.sessions ?? []).map(row => [row.id, row.title]));
+  }
+
   async listQuickActions(instanceId?: string): Promise<{ id: string; label: string }[]> {
     const { connection } = await this.resolveTarget(instanceId);
     const result = await this.call(['call', 'browser_list_quick_actions', '--args-json', '{}'], connection);

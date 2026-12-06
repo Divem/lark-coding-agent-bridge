@@ -169,10 +169,10 @@ if (!response) {
     expect(await runTurn('second')).toContainEqual({ type: 'final_text', content: '任务结果' });
     expect(await store.switchSession('chat', 'reset')).toBe(true);
     expect(await runTurn('third')).toContainEqual({ type: 'final_text', content: '任务结果' });
-    expect(store.listSessions('chat', 1)).toContain('会话 2（当前）');
-    expect(store.listSessions('chat', 1)).toContain('会话 1');
+    expect((await store.listSessions('chat', 1))).toContain('会话 2（当前）');
+    expect(await store.listSessions('chat', 1)).toContain('会话 1');
     expect(await store.resumeSession('chat', 'resume-first', 1)).toBe('resumed');
-    expect(store.listSessions('chat', 1)).toContain('会话 1（当前）');
+    expect(await store.listSessions('chat', 1)).toContain('会话 1（当前）');
     expect(await store.resumeSession('chat', 'resume-first', 2)).toBe('duplicate');
     expect(await store.resumeSession('another-chat', 'resume-foreign', 1)).toBe('missing');
     store = new ChatPageContinuations(path);
@@ -290,7 +290,7 @@ if (!response) {
     } } }));
     const store = new ChatPageContinuations(path);
     await store.load();
-    expect(store.listSessions('chat', 1)).toContain('会话 2（当前）');
+    expect(await store.listSessions('chat', 1)).toContain('会话 2（当前）');
     const queued = store.turn('chat', 1, ['before-switch']);
     const original = store.turn('chat', 0, ['unconfirmed']);
     await original.prepare(target);
@@ -744,7 +744,46 @@ if (!response) {
     expect(JSON.stringify(send.mock.calls.at(-1))).toContain('还没有已确认的任务');
     expect(JSON.stringify(send.mock.calls.at(-1))).not.toContain('task-sample');
     expect(await reopened.renameSession('dm', 1, '网页研究')).toBe(true);
-    expect(reopened.listSessions('dm', 1)).toContain('网页研究');
+    expect(await reopened.listSessions('dm', 1)).toContain('网页研究');
+  });
+
+  it('names /resume sessions after the desktop title, alias or first task preview', async () => {
+    const { adapter } = await gateway({
+      status: [ready, ready, ready],
+      browser_delegate: [
+        { ...done, conversationId: 'external-task-alpha' },
+        { ...done, taskId: 'task-beta', conversationId: 'external-task-beta' },
+      ],
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'chatpage-session-name-'));
+    cleanup.push(dir);
+    const path = join(dir, 'continuations.json');
+    const store = new ChatPageContinuations(path);
+    await store.load();
+    const runTurn = (message: string) => collect(adapter.run({
+      runId: message, prompt: message, chatpageBinding: store.turn('chat', store.generation('chat'), [message]),
+    }).events);
+    expect(await runTurn('第一项任务：整理季度数据')).toContainEqual({ type: 'final_text', content: '任务结果' });
+    await store.stageSessionPreview('chat', 0, '第一项任务：整理季度数据');
+    expect(await store.switchSession('chat', 'reset')).toBe(true);
+    expect(await runTurn('第二项任务')).toContainEqual({ type: 'final_text', content: '任务结果' });
+    // 标题查询失败时回退到首个任务摘要。
+    expect(await store.listSessions('chat', 1, undefined, async () => {
+      throw new Error('SCOPE_DENIED');
+    })).toContain('会话 1 · 第一项任务：整理季度数据');
+    const catalog: Record<string, string> = { 'external-task-alpha': '整理季度数据', 'external-task-beta': '第二轮会话' };
+    const listed = await store.listSessions('chat', 1, instanceId => instanceId, async (_generation, conversationId) => catalog[conversationId]);
+    expect(listed).toContain('会话 2 · 第二轮会话（当前）');
+    expect(listed).toContain('会话 1 · 整理季度数据');
+    // 别名优先于桌面标题。
+    expect(await store.renameSession('chat', 1, '季度盘点')).toBe(true);
+    expect(await store.listSessions('chat', 1, undefined, async () => undefined)).toContain('会话 1 · 季度盘点');
+    expect(store.sessionDisplayName('chat', 1)).toBe('季度盘点');
+    // 标题缓存随绑定文件持久化，重启后无需重新查询。
+    const reloaded = new ChatPageContinuations(path);
+    await reloaded.load();
+    expect(reloaded.sessionDisplayName('chat', 2)).toBe('第二轮会话');
+    expect(await reloaded.listSessions('chat', 1)).toContain('会话 2 · 第二轮会话（当前）');
   });
 
   it.each([

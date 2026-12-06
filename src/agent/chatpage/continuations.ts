@@ -61,6 +61,10 @@ interface Generation {
   resumeFrom?: number;
   lastUsedAt?: number;
   alias?: string;
+  /** ChatPage 侧的会话标题（查询成功后缓存），/resume 列表展示用。 */
+  title?: string;
+  /** 该会话第一个任务的文本摘要：标题查询失败时的兜底名称。 */
+  preview?: string;
   target?: ChatPageTarget;
   conversationId?: string;
   attempt?: { id: string; task?: TaskReference };
@@ -104,6 +108,20 @@ const SESSIONS_PER_PAGE = 10;
 // conversation share its canonical record, including any unresolved submission.
 function sourceGeneration(binding: Binding | undefined, generation: number): number {
   return binding?.generations[generation]?.resumeFrom ?? generation;
+}
+
+/** 会话名展示优先级：手动别名 > ChatPage 标题 > 首个任务摘要。 */
+function sessionNameOf(entry: Generation | undefined): string | undefined {
+  const name = (entry?.alias ?? entry?.title ?? entry?.preview)?.trim();
+  return name || undefined;
+}
+
+const SESSION_NAME_MAX = 40;
+
+function compactPreview(text: string): string | undefined {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  if (!compact) return undefined;
+  return compact.length <= SESSION_NAME_MAX ? compact : compact.slice(0, SESSION_NAME_MAX - 1) + '…';
 }
 
 export class ChatPageContinuations {
@@ -235,8 +253,39 @@ export class ChatPageContinuations {
   sessionLabel(scope: string, generation: number): string {
     const binding = this.data[scope];
     const source = sourceGeneration(binding, generation);
-    const alias = binding?.generations[source]?.alias;
-    return alias ? `会话 ${source + 1} · ${alias}` : `会话 ${source + 1}`;
+    const name = sessionNameOf(binding?.generations[source]);
+    return name ? `会话 ${source + 1} · ${name}` : `会话 ${source + 1}`;
+  }
+
+  /** /resume 编号对应的会话名（不含「会话 N」前缀）；编号无效时为 undefined。 */
+  sessionDisplayName(scope: string, number: number): string | undefined {
+    const binding = this.data[scope];
+    const entry = binding?.generations[number - 1];
+    return entry?.resumeFrom === undefined ? sessionNameOf(entry) : undefined;
+  }
+
+  /** 首个任务文本作为会话名兜底：每个会话只记录一次，多行压成一行。 */
+  async stageSessionPreview(scope: string, generation: number, text: string): Promise<void> {
+    const preview = compactPreview(text);
+    if (!preview) return;
+    await this.mutate(scope, binding => {
+      const source = sourceGeneration(binding, generation);
+      const entry = binding.generations[source] ??= {};
+      if (entry.preview) return { changed: false, result: undefined };
+      entry.preview = preview;
+      return { changed: true, result: undefined };
+    });
+  }
+
+  /** 缓存 /resume 列表查到的 ChatPage 会话标题；内容不变时不落盘。 */
+  async rememberTitle(scope: string, generation: number, title: string): Promise<void> {
+    await this.mutate(scope, binding => {
+      const entry = binding.generations[generation];
+      if (!entry || entry.resumeFrom !== undefined || !entry.conversationId) return { changed: false, result: undefined };
+      if (entry.title === title) return { changed: false, result: undefined };
+      entry.title = title;
+      return { changed: true, result: undefined };
+    });
   }
 
   /** 当前代际绑定的 ChatPage 会话 id；没有已确认的会话时为 undefined。 */
@@ -357,7 +406,12 @@ export class ChatPageContinuations {
     });
   }
 
-  listSessions(scope: string, requestedPage: number, profileName?: (instanceId: string) => string): string {
+  async listSessions(
+    scope: string,
+    requestedPage: number,
+    profileName?: (instanceId: string) => string,
+    resolveTitle?: (generation: number, conversationId: string, instanceId: string) => Promise<string | undefined>,
+  ): Promise<string> {
     const binding = this.data[scope];
     const sessions = Object.entries(binding?.generations ?? {})
       .flatMap(([key, entry]) => entry.resumeFrom === undefined && entry.conversationId && entry.target
@@ -369,8 +423,22 @@ export class ChatPageContinuations {
     const pages = Math.ceil(sessions.length / SESSIONS_PER_PAGE);
     const page = Math.min(requestedPage, pages);
     const start = (page - 1) * SESSIONS_PER_PAGE;
+    const visible = sessions.slice(start, start + SESSIONS_PER_PAGE);
+    if (resolveTitle) {
+      for (const session of visible) {
+        const entry = binding.generations[session.number - 1];
+        if (!entry?.alias) {
+          try {
+            const title = (await resolveTitle(session.number - 1, entry!.conversationId!, session.instanceId))?.trim();
+            if (title) await this.rememberTitle(scope, session.number - 1, title);
+          } catch {
+            // 标题查询失败（未授权历史 / 桌面离线）时沿用缓存标题或序号展示，不影响列表。
+          }
+        }
+      }
+    }
     const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-    const rows = sessions.slice(start, start + SESSIONS_PER_PAGE).map(session =>
+    const rows = visible.map(session =>
       `${this.sessionLabel(scope, session.number - 1)}${session.number === current ? '（当前）' : ''}` +
       `${profileName ? ` · Profile ${profileName(session.instanceId)}` : ''} · ${session.lastUsedAt ? date.format(session.lastUsedAt) : '使用时间未记录'}`);
     let heading = 'ChatPage 会话 · 下一条消息将开启新会话';
@@ -379,7 +447,7 @@ export class ChatPageContinuations {
     } else if (binding.generations[binding.generation]?.attempt) {
       heading = 'ChatPage 会话 · 当前任务受理待核实';
     }
-    const instructions = ['发送 /resume <编号> 切换会话。'];
+    const instructions = ['发送 /resume <编号> 切换会话，/rename <编号> <别名> 自定义会话名。'];
     if (pages > 1) instructions.push(`第 ${page}/${pages} 页，发送 /resume list <页码> 查看其他页。`);
     return [heading, ...rows, '', ...instructions].join('\n');
   }

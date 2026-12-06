@@ -330,6 +330,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
             threadId: firstMsg.threadId,
           });
         }
+        // Name new sessions after their first task so /resume listings stay readable
+        // when the desktop title lookup is unavailable (no history grant, offline).
+        if (continuations && firstMsg.rawContentType === 'text' && firstMsg.content.trim()) {
+          void continuations.stageSessionPreview(continuationScope(firstMsg), generation ?? 0, firstMsg.content)
+            .catch(() => undefined);
+        }
         await runAgentBatch({
           channel,
           executor,
@@ -838,16 +844,28 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
               reply = '下一条消息将开启新会话。已收到的任务仍在原会话中处理。';
             }
             break;
-          case 'list':
-            reply = continuations.listSessions(chatpageScope, sessionCommand.page, instanceId =>
-              agent instanceof ChatPageAdapter ? agent.browserProfileName(instanceId) : instanceId);
+          case 'list': {
+            const titles = new Map<string, Record<string, string>>();
+            reply = await continuations.listSessions(chatpageScope, sessionCommand.page, instanceId =>
+              agent instanceof ChatPageAdapter ? agent.browserProfileName(instanceId) : instanceId,
+            async (_generation, conversationId, instanceId) => {
+              if (!(agent instanceof ChatPageAdapter)) return undefined;
+              let map = titles.get(instanceId);
+              if (!map) {
+                map = await agent.sessionTitles(instanceId).catch(() => ({}));
+                titles.set(instanceId, map);
+              }
+              return map[conversationId];
+            });
             break;
+          }
           case 'resume': {
             const result = await continuations.resumeSession(chatpageScope, emsg.messageId, sessionCommand.number);
             if (result === 'resumed') {
               const profile = agent instanceof ChatPageAdapter
                 ? `（${agent.browserProfileName(mobile?.selectedBrowser(chatpageScope))}）` : '';
-              reply = `下一条消息将继续会话 ${sessionCommand.number}${profile}。已收到的任务仍在原会话中处理。`;
+              const name = continuations.sessionDisplayName(chatpageScope, sessionCommand.number);
+              reply = `下一条消息将继续会话 ${sessionCommand.number}${name ? `「${name}」` : ''}${profile}。已收到的任务仍在原会话中处理。`;
             }
             if (result === 'missing') reply = '找不到这个会话编号。发送 /resume 查看可选会话。';
             break;
