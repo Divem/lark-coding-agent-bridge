@@ -7,6 +7,17 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the versioning and release rules.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
+### Features
+
+- feat: /resume 会话列表显示会话名（别名 > 桌面标题 > 首个任务摘要）
+- feat: ChatPage 委托拒绝原因透传展示与 /status 会话忙闲
+
+### Other Changes
+
+- docs: README 补充 ChatPage 委托、会议智能体与本地 Web 控制台说明
+
 ## [0.8.0] - 2026-12-03
 
 ### Features
