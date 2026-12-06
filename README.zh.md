@@ -1,6 +1,6 @@
 # lark-channel-bridge
 
-把飞书 / Lark 消息和本地 Claude Code 或 Codex CLI 打通的轻量 bot。用一条命令启动，扫码绑定 PersonalAgent 应用，然后在飞书里和本机编程助手对话，让它读图、处理文件、改代码。
+把飞书 / Lark 消息和本地 Claude Code、Codex CLI 或 ChatPage 打通的轻量 bot。用一条命令启动，扫码绑定 PersonalAgent 应用，然后在飞书里和本机编程助手对话，让它读图、处理文件、改代码。
 
 [English README](./README.md)
 
@@ -8,7 +8,7 @@
 
 ## 主要功能
 
-- 在飞书私聊直接发消息，或在群里 `@bot`，把任务转给本机 Claude Code / Codex CLI。
+- 在飞书私聊直接发消息，或在群里 `@bot`，把任务转给本机 Claude Code、Codex CLI 或 ChatPage。
 - **流式卡片**：文本回复和工具调用实时更新在同一张卡片上。
 - **COT 过程消息**：可选先发一条过程消息展示 agent 的阶段性文本和工具调用，再单独发送最终答案。
 - **会话延续**：每个聊天、话题或文档评论有自己的会话，不会互相串。
@@ -16,6 +16,8 @@
 - **多工作空间**：用 `/cd` 切换当前项目，用 `/ws` 保存和复用常用项目目录。
 - **图片 / 文件**：直接发给 bot，bridge 下载到本地后交给本机 agent 处理。
 - **卡片按钮**：`/help`、`/ws list`、`/status` 返回可点击的交互卡片。
+- **会议智能体**：让 bot 加入飞书会议，结合字幕上下文回答问题，并生成会议纪要。
+- **本地 Web 控制台**：在浏览器里管理 profile、回复与访问设置、会议选项和在线 bot。
 
 ## 接入 ChatPage
 
@@ -136,6 +138,20 @@ lark-channel-bridge start --app-id cli_xxx
 
 Lark 国际版应用可加 `--tenant lark`。
 
+## 本地 Web 控制台
+
+启动机器级 supervisor 和 Web 控制台，再在浏览器中打开：
+
+```bash
+lark-channel-bridge run --web-ui
+# 在另一个终端执行：
+lark-channel-bridge ui
+```
+
+控制台可以管理本机所有 profile、模型与回复设置、访问控制、会议选项和在线 bot。使用 `lark-channel-bridge ui --print` 只打印地址，不自动打开浏览器。后台运行时使用 `lark-channel-bridge start --web-ui`；管理这个 supervisor 服务时，给 `stop`、`restart`、`status` 或 `unregister` 加上 `--web-ui`。
+
+不带 `--web-ui` 时，`run` 和 `start` 仍以单 profile 无界面模式运行。
+
 ## 后台运行
 
 `run` 适合首次配置和前台调试。确认 bot 能正常收发消息后，先用 `Ctrl-C` 停掉前台进程，再用系统服务常驻后台：
@@ -186,8 +202,9 @@ lark-channel-bridge status --profile codex
 ### 宿主 CLI
 
 ```text
-lark-channel-bridge run [--profile <name>] [--agent claude|codex] [--workspace <path>] [-c <config>]
-lark-channel-bridge migrate [--profile <name>] [--agent claude|codex]
+lark-channel-bridge run [--profile <name>] [--agent claude|codex|chatpage] [--workspace <path>] [--web-ui] [-c <config>]
+lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|chatpage]
+lark-channel-bridge ui [--print]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
 lark-channel-bridge --help
@@ -204,7 +221,10 @@ lark-channel-bridge profile remove <name>
 lark-channel-bridge profile remove <name> --purge --yes
 lark-channel-bridge profile export <name> [--output ./profile.json] [--force]
 lark-channel-bridge profile export <name> --include-secrets --yes
+lark-channel-bridge profile attach-browser --profile chatpage [--keep-old-as <别名>]
 ```
+
+对 ChatPage profile，`profile attach-browser` 可以交互式选择并授权一个在线浏览器。替换已有绑定时，`--keep-old-as` 会把原目标及其会话关联保留到另一个名称下。
 
 `profile remove` 默认归档本地状态，也可以删除当前激活的 profile。若还剩其他 profile，会自动切到下一个；若这是最后一个 profile，会清空 root config，之后可以用同名重新创建。只有加 `--purge --yes` 才会永久删除。`profile export` 默认脱敏 app secret；只有加 `--include-secrets --yes` 才会导出敏感配置。
 
@@ -228,6 +248,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/invite group` | 允许当前群使用 bot |
 | `/invite all group` | 允许 bot 所在的所有群使用 |
 | `/remove user @某人`, `/remove admin @某人`, `/remove group` | 移除访问控制条目 |
+| `/meeting ...` | 加入、查看、提问、总结或离开飞书会议，见[会议智能体](#会议智能体) |
 | `/stop` | 停止当前 run，也可点卡片停止按钮 |
 | `/timeout [N\|off\|default]` | 设置或清除当前会话的 idle watchdog |
 | `/ps` | 列出本机 bridge 进程 |
@@ -252,7 +273,43 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 
 每个 profile 都使用当前 profile 的 lark-cli 目录：`~/.lark-channel/profiles/<profile>/lark-cli`。agent 子进程会收到指向这个目录的 `LARKSUITE_CLI_CONFIG_DIR`，所以一个 profile 里的个人授权不会共享给另一个 profile。
 
-默认策略是 `bot-only`：lark-cli 使用应用 / bot 身份，不访问个人资源。当用户为了日历、邮箱、云盘等个人资源完成授权后，当前 profile 可以切到 `user-default`，保留应用身份，同时允许已授权的用户身份。owner/admin 可以在 `/config` 查看或切换这个策略；`/status` 会用 `lark-cli: app` 或 `lark-cli: user-ready` 展示当前摘要。
+默认策略是 `bot-only`：lark-cli 使用应用 / bot 身份，不访问个人资源。当用户为了日历、邮箱、云盘等个人资源完成授权后，当前 profile 可以切到 `user-default`，保留应用身份，同时允许已授权的用户身份。owner/admin 可以在 `/config` 查看或切换这个策略；`/status` 会用 `lark-cli: app` 或 `lark-cli: user-ready` 展示当前摘要。团队版始终强制使用 `bot-only`。
+
+## 会议智能体
+
+Claude Code 和 Codex profile 可以让 bot 作为真实参会成员加入飞书会议，接收会议字幕、会中消息、成员进退和文档分享事件，结合字幕上下文回答明确的问题并生成纪要。该功能默认关闭，ChatPage profile 不支持 `/meeting` 命令。
+
+### 配置
+
+1. 通过[内测体验群](https://go.larkoffice.com/join-chat/2f4nb0e1-fe00-4f67-bed7-25beaf533fbd)为应用申请「智能体入会」内测权限。该能力由飞书灰度开放。
+2. 给应用身份授予以下权限：
+   - `vc:meeting.bot.join:write`：入会、离会
+   - `vc:meeting.message:write`：发送会中回答
+   - `vc:meeting.meetingevent:read`：接收字幕等会中事件
+3. 使用长连接事件模式时，订阅 `vc.bot.meeting_invited_v1`、`vc.bot.meeting_activity_v1` 和 `vc.bot.meeting_ended_v1`。
+4. 在 Web 控制台开启「会议智能体」（或把 profile 的 `meeting.enabled` 设为 `true`），然后重启 bot。控制台可执行只读权限检查；缺少权限时会提供权限申请页面入口。
+
+### 使用
+
+只有应用 owner 和管理员可以执行 `/meeting` 命令。使用 9 位纯数字会议号入会，不要传会议链接：
+
+```text
+/meeting join 123456789
+```
+
+在会中消息里发送 `@<bot 当前名字> <问题>`，或使用配置的触发前缀（默认 `@bot`）。语音字幕只作为上下文，不会自行触发 agent；回答可以发到会中、来源 IM 会话或两者。通过 `/meeting ask` 和 `/meeting notes` 发起的请求只回复给命令发送者。
+
+| 命令 | 作用 |
+|---|---|
+| `/meeting`, `/meeting status` | 查看当前会议会话 |
+| `/meeting join <9位会议号>` | 加入会议 |
+| `/meeting ask <问题>` | 结合当前字幕上下文私下提问 |
+| `/meeting notes [会议号]` | 私下生成简洁纪要 |
+| `/meeting transcript [会议号]` | 查看实际提供给 agent 的字幕上下文 |
+| `/meeting stop [会议号]` | 中断该会议当前任务 |
+| `/meeting leave [会议号]` | 离开会议 |
+
+bot 可以同时跟进多场会议；命令无法确定目标时加上会议号。可选配置包括被邀请时自动入会、字幕缓冲大小、回答位置、触发前缀，以及会议结束后自动把纪要发到来源聊天或应用 owner。自动纪要默认关闭。
 
 ## 工作目录
 
@@ -317,7 +374,9 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 
 **聊天访问默认是私有的：开箱即用时，只有"你"能在私聊和群聊里用这个 bot。** 这里的"你" = 创建 / 拥有这个飞书应用的人（也就是扫码把 bot 建起来的那位）。bot 会自动从飞书查出谁是应用 owner，所以**一个人用聊天入口完全不用配置**——你私聊它、在任意群里 @它都正常工作，其他人的聊天消息会被静默忽略（bot 不会回"你没权限"，免得暴露自己的存在）。云文档评论按文档权限生效，见下文。
 
-想让别的同事或某些群也能用，就把他们加进下面三类名单：
+这是 Claude Code 和 Codex profile 默认的**个人版**。如果要开放给团队使用，可以在 Web 控制台选择**团队版**，或把 profile 的 `mode` 设为 `"team"`：任何人都不受用户或群白名单限制，但管理命令仍仅限 owner 和管理员，lark-cli 也强制只使用应用身份。ChatPage profile 始终使用个人访问规则。
+
+个人版下想让别的同事或某些群也能用，就把他们加进下面三类名单：
 
 | 名单 | 控制谁 | 加入 | 移除 |
 |------|--------|------|------|

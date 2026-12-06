@@ -1,6 +1,6 @@
 # lark-channel-bridge
 
-A lightweight bot that bridges Feishu / Lark messenger with your local Claude Code or Codex CLI. Run one command, scan a QR code to bind a PersonalAgent app, and talk to your local coding agent from chat.
+A lightweight bot that bridges Feishu / Lark messenger with local Claude Code, Codex CLI, or ChatPage. Run one command, scan a QR code to bind a PersonalAgent app, and talk to your local coding agent from chat.
 
 [中文 README](./README.zh.md)
 
@@ -8,7 +8,7 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 
 ## What it does
 
-- Forwards Feishu / Lark messages to local Claude Code or Codex CLI. Send a DM directly, or `@bot` in a group.
+- Forwards Feishu / Lark messages to local Claude Code, Codex CLI, or ChatPage. Send a DM directly, or `@bot` in a group.
 - **Streaming card**: text replies and tool calls update on one Lark card in real time.
 - **COT process messages**: optionally send a process message with agent progress text and tool calls, then send the final answer separately.
 - **Session continuity**: each chat, topic, or document comment thread keeps its own session.
@@ -16,6 +16,8 @@ For a product walkthrough, see the [Feishu document](https://larkcommunity.feish
 - **Multiple workspaces**: use `/cd` to switch the current project, and `/ws` to save and reuse common project directories.
 - **Images and files**: send them to the bot directly, and the bridge downloads them locally for the agent.
 - **Interactive cards**: `/help`, `/ws list`, and `/status` return cards with clickable buttons.
+- **In-meeting agent**: let the bot join Feishu meetings, answer questions with transcript context, and generate meeting notes.
+- **Local web console**: manage profiles, presentation and access settings, meeting options, and running bots from a browser.
 
 ## ChatPage gateway
 
@@ -33,7 +35,7 @@ The first text message starts a ChatPage conversation. Follow-up messages use th
 
 Use `/task` for the current conversation's task card, `/tabs` and `/tab <id>` to select a tab, and `/shot` for a screenshot. `/actions` lists quick actions, `/action <name-or-id>` runs one, and `/pin-action` / `/unpin-action` manage the mobile menu. Quote an old bot reply to continue its conversation, or use `/rename <number> <alias>` to label it. Final answers that could not be confirmed as sent are persisted and retried after reconnect or restart. Use `/resend` to retry them manually, and only use `/resend force` after checking for a missing message beyond Feishu's deduplication window. Use `/status` to check the latest task and `/stop` to request cancellation. See the [Chinese setup guide](./README.zh.md#接入-chatpage) for pairing, saving the profile configuration, and targeting a browser instance.
 
-To switch browsers in the same bot chat, add named targets under `chatpage.browserProfiles`. Each target has a `browserInstanceId` and an optional `tabId`. The top-level instance remains `default`. Enable the gateway and authorize the Bridge client in each target Profile, then restart the Bridge. Send `/profiles` to see the current browser's gateway label, connection status, instance ID suffix, switch commands, and setup steps for adding another Profile. Send `/profile <name>` to start a new conversation in the selected browser. Queued and running tasks keep their original target. Resuming a conversation selects its original Profile, and quoting an old reply uses that Profile for the quoted turn. Use `/tabs` to choose a tab in the selected Profile.
+To switch browsers in the same bot chat, run `lark-channel-bridge profile attach-browser --profile chatpage` and select an online browser Profile. Alternatively, add named targets under `chatpage.browserProfiles`. Each target has a `browserInstanceId` and an optional `tabId`. The top-level instance remains `default`. Enable the gateway and authorize the Bridge client in each target Profile, then restart the Bridge. Send `/profiles` to see the current browser's gateway label, connection status, instance ID suffix, switch commands, and setup steps for adding another Profile. Send `/profile <name>` to start a new conversation in the selected browser. Queued and running tasks keep their original target. Resuming a conversation selects its original Profile, and quoting an old reply uses that Profile for the quoted turn. Use `/tabs` to choose a tab in the selected Profile.
 
 In full delegation mode, text messages use the conversation's project by default. A tab selected with `/tabs` or `/tab <id>` applies to the next text task. If ChatPage rejects the task because the tab is unavailable, the Feishu card lets you pick a new tab or retry the original message using the same project and conversation. Browser delegation continues to use the selected tab for subsequent tasks.
 
@@ -45,6 +47,7 @@ To browse desktop history, reload the updated extension, restart the Bridge, and
 - At least one local agent installed and logged in:
   - Claude Code: `claude`, see https://docs.anthropic.com/en/docs/claude-code/quickstart
   - Codex CLI: `codex`, see https://developers.openai.com/codex/cli
+  - ChatPage: `ms-chatpage` and a paired external gateway; see [ChatPage gateway](#chatpage-gateway).
 - A Feishu / Lark **PersonalAgent** app. The first-run QR wizard can create and bind one for you.
 
 ## Install
@@ -80,6 +83,20 @@ lark-channel-bridge start --app-id cli_xxx
 ```
 
 For Lark global apps, add `--tenant lark`.
+
+## Local web console
+
+Start the machine-wide supervisor and web console, then open the console in your browser:
+
+```bash
+lark-channel-bridge run --web-ui
+# In another terminal:
+lark-channel-bridge ui
+```
+
+The console manages all local profiles, their models and presentation settings, access control, meeting options, and running bots. Use `lark-channel-bridge ui --print` to print its URL instead of opening a browser. For background operation, use `lark-channel-bridge start --web-ui`; pass `--web-ui` to `stop`, `restart`, `status`, or `unregister` when managing that supervisor service.
+
+Without `--web-ui`, `run` and `start` operate a single profile in headless mode.
 
 ## Background service
 
@@ -131,8 +148,9 @@ lark-channel-bridge status --profile codex
 ### Host CLI
 
 ```text
-lark-channel-bridge run [--profile <name>] [--agent claude|codex] [--workspace <path>] [-c <config>]
-lark-channel-bridge migrate [--profile <name>] [--agent claude|codex]
+lark-channel-bridge run [--profile <name>] [--agent claude|codex|chatpage] [--workspace <path>] [--web-ui] [-c <config>]
+lark-channel-bridge migrate [--profile <name>] [--agent claude|codex|chatpage]
+lark-channel-bridge ui [--print]
 lark-channel-bridge ps
 lark-channel-bridge kill <id|#>
 lark-channel-bridge --help
@@ -149,7 +167,10 @@ lark-channel-bridge profile remove <name>
 lark-channel-bridge profile remove <name> --purge --yes
 lark-channel-bridge profile export <name> [--output ./profile.json] [--force]
 lark-channel-bridge profile export <name> --include-secrets --yes
+lark-channel-bridge profile attach-browser --profile chatpage [--keep-old-as <alias>]
 ```
+
+For ChatPage profiles, `profile attach-browser` interactively selects and authorizes an online browser target. When replacing an existing browser binding, `--keep-old-as` preserves the old target and its conversation associations under another alias.
 
 `profile remove` archives local state by default, including the active profile. If other profiles remain, the bridge switches to the next one; if it was the last profile, the root config is cleared so the same name can be created again. `--purge --yes` permanently deletes local state. `profile export` redacts app secrets by default; `--include-secrets --yes` includes sensitive config.
 
@@ -173,6 +194,7 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/invite group` | Allow the current group to use the bot |
 | `/invite all group` | Allow all groups the bot has joined |
 | `/remove user @name`, `/remove admin @name`, `/remove group` | Remove access entries |
+| `/meeting ...` | Join, inspect, query, summarize, or leave Feishu meetings; see [In-meeting agent](#in-meeting-agent) |
 | `/stop` | Stop the current run, including the card stop button |
 | `/timeout [N\|off\|default]` | Set or clear the current session idle watchdog |
 | `/ps` | List local bridge processes |
@@ -197,7 +219,43 @@ When COT is enabled, the bridge splits the process view and final answer into tw
 
 Each profile uses a profile-local lark-cli directory at `~/.lark-channel/profiles/<profile>/lark-cli`. The agent process receives `LARKSUITE_CLI_CONFIG_DIR` for that directory, so personal authorization in one profile is not shared with another profile.
 
-The default policy is `bot-only`: lark-cli uses the app/bot identity and does not access personal resources. When a user authorizes personal resources such as calendar, mail, or drive, the current profile can switch to `user-default`, which keeps app identity available and also allows the authorized user identity. Owner/admin users can inspect or change this policy in `/config`; `/status` shows the current summary as `lark-cli: app` or `lark-cli: user-ready`.
+The default policy is `bot-only`: lark-cli uses the app/bot identity and does not access personal resources. When a user authorizes personal resources such as calendar, mail, or drive, the current profile can switch to `user-default`, which keeps app identity available and also allows the authorized user identity. Owner/admin users can inspect or change this policy in `/config`; `/status` shows the current summary as `lark-cli: app` or `lark-cli: user-ready`. Team mode always enforces `bot-only`.
+
+## In-meeting agent
+
+Claude Code and Codex profiles can join Feishu meetings as a real bot participant. The bot receives meeting transcripts, chat messages, participant changes, and document-share events; it can answer explicit questions with transcript context and generate notes. This feature is disabled by default, and the `/meeting` command is unavailable for ChatPage profiles.
+
+### Setup
+
+1. Request access to the in-meeting agent beta for your app through the [early-bird group](https://go.larkoffice.com/join-chat/2f4nb0e1-fe00-4f67-bed7-25beaf533fbd). The feature is allowlisted by Feishu.
+2. Grant the app identity these scopes:
+   - `vc:meeting.bot.join:write` — join and leave meetings
+   - `vc:meeting.message:write` — send in-meeting answers
+   - `vc:meeting.meetingevent:read` — receive transcripts and other meeting activity
+3. In long-connection event mode, subscribe to `vc.bot.meeting_invited_v1`, `vc.bot.meeting_activity_v1`, and `vc.bot.meeting_ended_v1`.
+4. Enable **In-meeting agent** in the web console (or set the profile's `meeting.enabled` to `true`), then restart the bot. The console can run a read-only preflight and link to the scope-application page when permissions are missing.
+
+### Use
+
+Only the app owner and admins can run `/meeting` commands. Join with a nine-digit meeting number, not a meeting URL:
+
+```text
+/meeting join 123456789
+```
+
+In the meeting chat, send `@<bot-name> <question>`, or use the configured trigger prefix (`@bot` by default). Transcript content is context only and never starts an agent run by itself. Answers can be delivered to the meeting, the originating IM chat, or both. `/meeting ask` and `/meeting notes` always reply only to the caller.
+
+| Command | Effect |
+|---|---|
+| `/meeting`, `/meeting status` | Show active meeting sessions |
+| `/meeting join <9-digit-number>` | Join a meeting |
+| `/meeting ask <question>` | Ask privately with the current transcript as context |
+| `/meeting notes [meeting-number]` | Generate concise notes privately |
+| `/meeting transcript [meeting-number]` | Inspect the transcript context supplied to the agent |
+| `/meeting stop [meeting-number]` | Interrupt the current run for a meeting |
+| `/meeting leave [meeting-number]` | Leave a meeting |
+
+The bot can follow multiple meetings; add the meeting number when a command is ambiguous. Optional settings include automatic join on invitation, transcript buffer size, answer destination, trigger prefix, and automatic end-of-meeting notes sent to the originating chat or app owner. Automatic notes are off by default.
 
 ## Working directories
 
@@ -262,7 +320,9 @@ Set `LARK_CHANNEL_HOME=/path/to/state` to move all local bridge state. `LARK_CHA
 
 **Chat access is private by default: out of the box, only *you* can use the bot in DMs and groups.** "You" = whoever created / owns the Feishu app (the person who scanned the QR to set it up). The bot figures out who the app owner is automatically from Feishu, so **solo chat use needs zero configuration** — you can DM it and `@`-mention it in any group, and everyone else's chat messages are silently ignored (no "permission denied" reply, which would only confirm the bot exists). Cloud-doc comments are document-scoped; see below.
 
-To let other people or groups in, add them to one of three lists:
+This is **personal mode**, the default for Claude Code and Codex profiles. For an open team deployment, select **Team mode** in the web console or set the profile's `mode` to `"team"`: anyone can then use the bot without user or group allowlists, while management commands remain restricted to the owner and admins. Team mode also forces lark-cli to use only the app identity. ChatPage profiles always use personal access rules.
+
+To let other people or groups in while using personal mode, add them to one of three lists:
 
 | List | Controls | Add | Remove |
 |------|----------|-----|--------|
