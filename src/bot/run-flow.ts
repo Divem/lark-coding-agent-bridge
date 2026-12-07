@@ -27,6 +27,7 @@ export interface StartRunFlowInput {
   prompt: string;
   chatpageBinding?: AgentRunOptions["chatpageBinding"];
   attachments: AgentAttachment[];
+  input?: AgentRunOptions['input'];
   access: AccessDecision;
   capability: AgentCapability;
   profileConfig: ProfileConfig;
@@ -144,6 +145,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
       scopeId: input.scopeId,
       ...(input.chatpageBinding ? { chatpageBinding: input.chatpageBinding } : {}),
       policy,
+      input: input.input,
       sessionId,
       threadId,
       model: resolveModelArg(

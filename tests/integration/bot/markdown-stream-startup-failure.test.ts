@@ -1,6 +1,7 @@
 import type { NormalizedMessage } from '@larksuite/channel';
 import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatPageAdapter } from '../../../src/agent/chatpage/adapter.js';
 import type { AgentAdapter, AgentEvent } from '../../../src/agent/types.js';
@@ -52,6 +53,7 @@ interface FakeLarkChannel {
         message: {
           get: ReturnType<typeof vi.fn>;
         };
+        messageResource: {get:ReturnType<typeof vi.fn>};
         messageReaction: {
           create: ReturnType<typeof vi.fn>;
           delete: ReturnType<typeof vi.fn>;
@@ -498,6 +500,38 @@ describe('ChatPage IM intake', () => {
     expect(await h.agent.runOptions[0]?.chatpageBinding?.prepare(target, true)).toEqual({ conversationId: 'operator-history' });
   });
 
+  it('passes original attachments and ordered parts to full ChatPage delegation',async()=>{
+    const h=await createHarness({agentKind:'chatpage',messageReply:'text',events:[{type:'final_text',content:'done'},{type:'done',terminationReason:'normal'}]});
+    h.profileConfig.chatpage={mode:'full',operatorOpenId:'ou_owner'};
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({...message('om_full_image','请参考 ![image](private_image_key) 改页面 🧩'),senderId:'ou_owner',rawContentType:'post',resources:[{type:'image',fileKey:'private_image_key'}]});
+    await waitFor(()=>h.agent.runOptions.length===1);
+    const run=h.agent.runOptions[0]!;
+    expect(run.prompt).not.toContain('private_image_key');
+    expect(run.input?.attachments).toEqual([expect.objectContaining({kind:'image',size:13,sourceMessageId:'om_full_image'})]);
+    expect(run.input?.parts.map(part=>part.type)).toContain('attachment');
+  });
+  it('does not execute when a necessary attachment fails to download',async()=>{
+    const h=await createHarness({agentKind:'chatpage',messageReply:'text',events:[{type:'done',terminationReason:'normal'}]});
+    h.profileConfig.chatpage={mode:'full',operatorOpenId:'ou_owner'};
+    h.channel.rawClient.im.v1.messageResource.get.mockRejectedValue(new Error('download denied'));
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({...message('om_bad_image','看这张图'),senderId:'ou_owner',rawContentType:'post',resources:[{type:'image',fileKey:'bad'}]});
+    await waitFor(()=>h.channel.sent.some(item=>JSON.stringify(item.content).includes('附件未准备完成')));
+    expect(h.agent.runOptions).toHaveLength(0);
+  });
+
+  it('accepts owner rich text and does not execute embedded control commands', async () => {
+    const h=await createHarness({agentKind:'chatpage',messageReply:'text',events:[{type:'final_text',content:'done'},{type:'done',terminationReason:'normal'}]});
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({...message('om_post','**需求** 🧩\n- 保留列表'),senderId:'ou_owner',rawContentType:'post'});
+    await waitFor(()=>h.agent.runOptions.length===1);
+    expect(h.agent.runOptions[0]?.prompt).toBe('**需求** 🧩\n- 保留列表');
+    await h.channel.handlers.message?.({...message('om_post_command','/new'),senderId:'ou_owner',rawContentType:'post'});
+    await waitFor(()=>h.agent.runOptions.length===2);
+    expect(h.agent.runOptions[1]?.prompt).toBe('/new');
+  });
+
   it('accepts raw text from the owner in a direct message and blocks groups, other users and attachments', async () => {
     const h = await createHarness({
       agentKind: 'chatpage',
@@ -518,7 +552,7 @@ describe('ChatPage IM intake', () => {
       ...message('om_image', '拒绝图片'), senderId: 'ou_owner', rawContentType: 'image',
     });
     await waitFor(() => h.channel.sent.length > 0);
-    expect(lastMarkdown(h.channel)).toContain('单聊文本任务');
+    expect(lastMarkdown(h.channel)).toContain('受支持单聊任务');
     expect(h.agent.runOptions).toHaveLength(0);
 
     await h.channel.handlers.message?.({
@@ -695,6 +729,7 @@ function createFakeLarkChannel(harnessOptions: {
           message: {
             get: vi.fn(async () => ({ data: { items: [] } })),
           },
+          messageResource: {get:vi.fn(async()=>({headers:{'content-type':'image/png'},getReadableStream:()=>Readable.from([Buffer.from('image fixture')])}))},
           messageReaction: {
             create: vi.fn(harnessOptions.reactionCreate ?? (async () => ({ data: { reaction_id: 'reaction_1' } }))),
             delete: vi.fn(async () => ({})),

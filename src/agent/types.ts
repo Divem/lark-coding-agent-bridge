@@ -30,6 +30,23 @@ export type AgentEvent =
 
 export const CLAUDE_DEFAULT_PERMISSION_MODE: ClaudePermissionMode = 'bypassPermissions';
 
+export interface AgentInputAttachment {
+  attachmentId: string;
+  path: string;
+  name: string;
+  mimeType: string;
+  kind: 'image' | 'file' | 'audio' | 'video';
+  sha256: string;
+  size: number;
+  sourceMessageId?: string;
+}
+export interface AgentTaskInput {
+  /** Local recovery evidence, never forwarded through the gateway. */
+  recovery?: {scope:string;generation:number;messages:import('@larksuite/channel').NormalizedMessage[];dispatch?:import('./chatpage/continuations').ChatPageDispatch};
+  parts: Array<{type:'text';text:string}|{type:'attachment';attachmentId:string}>;
+  attachments: AgentInputAttachment[];
+}
+
 export interface AgentRunOptions {
   runId: string;
   chatpageBinding?: ChatPageTurnBinding;
@@ -39,6 +56,7 @@ export interface AgentRunOptions {
   threadId?: string;
   model?: string;
   images?: readonly string[];
+  input?: AgentTaskInput;
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
   /**

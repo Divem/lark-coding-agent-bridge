@@ -1,10 +1,11 @@
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import type { ChatPageTabSelection, ChatPageTarget, TaskReference } from './continuations';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CHATPAGE_PROFILE_INSTANCE, type ChatPageConfig } from '../../config/profile-schema';
 import { spawnProcess } from '../../platform/spawn';
+import { InputPreparationJournal } from './input-journal';
 import { checkAgentAvailability, type AgentAvailability } from '../preflight';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../types';
 
@@ -113,6 +114,8 @@ const EXPLICIT_REJECTIONS = new Set([
   'BROWSER_INSTANCE_CHECKING', 'BROWSER_INSTANCE_CONFLICT', 'BROWSER_INSTANCE_REBIND_REQUIRED',
   'BROWSER_UPDATING', 'GATEWAY_PROTOCOL_MISMATCH', 'GATEWAY_ROUTE_STATE_UNAVAILABLE',
   'DELEGATE_SESSION_FORBIDDEN', 'DELEGATE_SESSION_MISSING', 'DELEGATE_NOT_ACCEPTED', 'WORKSPACE_INVALID', 'REQUEST_CONFLICT',
+  'INPUT_INVALID', 'INPUT_LIMIT', 'INPUT_UNAVAILABLE', 'INPUT_CAPABILITY_UNAVAILABLE',
+  'INPUT_PARTIAL', 'INPUT_CORRUPT', 'INPUT_BUSY', 'INPUT_IO', 'INPUT_ABORTED',
 ]);
 
 export class GatewayError extends Error {
@@ -246,6 +249,8 @@ export class ChatPageAdapter implements AgentAdapter {
     let taskId: string | undefined;
     const binding = opts.chatpageBinding;
     let reserved = false;
+    let inputJournal:InputPreparationJournal|undefined;
+    const recovery=opts.input?.recovery;
     try {
       if (stop.aborted) {
         update('已在派发前停止。');
@@ -253,7 +258,7 @@ export class ChatPageAdapter implements AgentAdapter {
         return;
       }
       if (opts.images?.length || opts.sessionId || opts.threadId) {
-        throw new Error('ChatPage Bridge 仅支持发起新的文本委托。');
+        throw new Error('请使用 ChatPage 会话绑定续接任务，并通过结构化输入提交附件。');
       }
 
       const { identity, connection: target, profile, instance } = await this.resolveTarget(binding?.browserInstanceId);
@@ -262,6 +267,7 @@ export class ChatPageAdapter implements AgentAdapter {
       const taskEvent = { type: 'chatpage_task' as const, browser, browserTarget };
       const selection = binding?.dispatch?.tab;
       const full = this.fullDelegation;
+      if(opts.input?.attachments.length&&!full)throw new Error('附件需要完整 ChatPage 委托授权。');
       const wantStepDetails = full && !!binding?.dispatch;
       const statusTool = full ? 'chatpage_task_status' : 'browser_task_status';
       const cancelTool = full ? 'chatpage_task_cancel' : 'browser_task_cancel';
@@ -316,18 +322,39 @@ export class ChatPageAdapter implements AgentAdapter {
           throw new GatewayError('GATEWAY_PROTOCOL_MISMATCH');
         }
       }
+      if(recovery&&opts.input?.attachments[0]) {
+        inputJournal=new InputPreparationJournal(join(dirname(opts.input.attachments[0].path),'input-preparations'));
+        await inputJournal.update(recovery,'uploading',{target:identity,files:opts.input.attachments.map(({attachmentId,sha256,size,name})=>({attachmentId,sha256,size,name}))});
+      }
       if (binding) {
         reserved = await binding.reserve(unconfirmedPrior);
         if (!reserved || stop.aborted) {
           if (reserved) await binding.rejected();
+          if(recovery)await inputJournal?.update(recovery,stop.aborted?'cancelled':'failed');
           yield { type: 'done', terminationReason: stop.aborted ? 'interrupted' : 'normal' };
           return;
         }
       }
 
+      let input:Record<string,unknown>|undefined;
+      if(opts.input?.attachments.length) {
+        const attachments:Record<string,unknown>[]=[];
+        for(const ref of opts.input.attachments) {
+          stop.throwIfAborted();
+          const {path,...metadata}=ref;
+          const uploaded=await this.call(['upload-input','--file',path,'--args-json',JSON.stringify({...metadata,requestId:binding?.requestId??opts.runId})],target,undefined,{signal:stop,timeoutMs:120_000});
+          if(typeof uploaded.assetId!=='string'||uploaded.sha256!==ref.sha256||uploaded.size!==ref.size)throw new GatewayError('INVALID_RESPONSE');
+          attachments.push({...metadata,assetId:uploaded.assetId});
+          update(`已上传 ${attachments.length}/${opts.input.attachments.length} 个附件，正在准备任务。`);
+          yield {type:'text',delta:`已上传 ${attachments.length}/${opts.input.attachments.length} 个附件。\n`};
+        }
+        input={parts:opts.input.parts,attachments};
+      }
+      stop.throwIfAborted();
       const args = full
         ? ['call', 'chatpage_delegate', '--stdin', '--stdin-arg', 'task', '--args-json', JSON.stringify({
           requestId: binding?.requestId ?? opts.runId,
+          ...(input?{input}:{}),
           conversationId: prepared?.conversationId,
           workspaceId: binding?.dispatch?.workspaceId ??
             (!prepared?.conversationId && profile.name === 'default' ? this.config.workspaceId : undefined),
@@ -337,6 +364,7 @@ export class ChatPageAdapter implements AgentAdapter {
           ? ['call', 'browser_run_quick_action', '--args-json', JSON.stringify({ actionId, tabId, conversationId: prepared?.conversationId })]
           : ['call', 'browser_delegate', '--tab', String(tabId), '--stdin', '--stdin-arg', 'task'];
       if (binding && !full && !actionId) args.push('--args-json', JSON.stringify({ continuationVersion: 1, conversationId: prepared?.conversationId }));
+      if(recovery)await inputJournal?.update(recovery,'submitting');
       submitting = true;
       let task: ChatPageTask;
       try {
@@ -362,6 +390,7 @@ export class ChatPageAdapter implements AgentAdapter {
       }
       submitting = false;
       taskId = task.taskId;
+      if(recovery)await inputJournal?.update(recovery,'accepted',{taskId}).catch(()=>{});
       const conversationId = task.conversationId;
       update(taskSummary(task));
       if (binding?.dispatch && isChatPageTaskActive(task)) yield { ...taskEvent, task };
@@ -410,9 +439,10 @@ export class ChatPageAdapter implements AgentAdapter {
     } catch (error) {
       const unknown = submitting && !(error instanceof GatewayError && EXPLICIT_REJECTIONS.has(error.code));
       let released = false;
-      if (reserved && submitting && !unknown && binding) {
+      if (reserved && !taskId && !unknown && binding) {
         released = await binding.rejected().then(() => true, () => false);
       }
+      if(recovery&&!taskId&&!unknown)await inputJournal?.update(recovery,stop.aborted?'cancelled':'failed').catch(()=>{});
       const message = describeChatPageError(error);
       const prefix = unknown ? '任务是否已受理暂无法确认，请到 ChatPage 核对。' : '';
       const failure = prefix ? `${prefix}\n${message}` : message;
@@ -425,7 +455,7 @@ export class ChatPageAdapter implements AgentAdapter {
         binding?.dispatch?.tab && !binding.dispatch.actionId &&
         error instanceof GatewayError && error.code === 'TAB_NOT_FOUND';
       yield {
-        type: 'error', message: failure, terminationReason: 'failed',
+        type: 'error', message: failure, terminationReason: stop.aborted?'interrupted':'failed',
         ...(canRetryWithoutTab ? { chatpageRecovery: 'tab-unavailable' } : {}),
       };
     }
@@ -602,17 +632,20 @@ export class ChatPageAdapter implements AgentAdapter {
     }
   }
 
-  private call(args: string[], connection: string[], input?: string): Promise<Record<string, unknown>> {
+  private call(args: string[], connection: string[], input?: string,options:{signal?:AbortSignal;timeoutMs?:number}={}): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
+      options.signal?.throwIfAborted();
       const child = spawnProcess(
         this.binary,
         ['browser', ...args, ...connection, '--timeout', '8000', '--json'],
         { stdio: ['pipe', 'pipe', 'ignore'] },
       );
+      const abort=()=>{child.kill();reject(new GatewayError('INPUT_ABORTED'));};
+      options.signal?.addEventListener('abort',abort,{once:true});
       const timeout = setTimeout(() => {
         child.kill();
         reject(new GatewayError('CLI_TIMEOUT'));
-      }, CLI_TIMEOUT_MS);
+      }, options.timeoutMs??CLI_TIMEOUT_MS);
       let size = 0;
       const chunks: Buffer[] = [];
       child.stdout?.on('data', (chunk: Buffer) => {
@@ -625,10 +658,12 @@ export class ChatPageAdapter implements AgentAdapter {
         chunks.push(chunk);
       });
       child.on('error', () => {
+        options.signal?.removeEventListener('abort',abort);
         clearTimeout(timeout);
         reject(new GatewayError('CLI_UNAVAILABLE'));
       });
       child.on('close', (code) => {
+        options.signal?.removeEventListener('abort',abort);
         clearTimeout(timeout);
         try {
           const response = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> | null;

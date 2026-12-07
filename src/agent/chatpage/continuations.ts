@@ -27,6 +27,13 @@ export interface ChatPageDispatch {
   replyTo?: string;
 }
 
+export interface ChatPageSessionPage {
+  heading: string;
+  page: number;
+  pages: number;
+  sessions: { number: number; label: string; detail: string; current: boolean }[];
+}
+
 interface Delivery extends ChatPageNoticePart {
   id: string;
   generation: number;
@@ -412,16 +419,32 @@ export class ChatPageContinuations {
     profileName?: (instanceId: string) => string,
     resolveTitle?: (generation: number, conversationId: string, instanceId: string) => Promise<string | undefined>,
   ): Promise<string> {
+    const result = await this.listSessionPage(scope, requestedPage, profileName, resolveTitle);
+    if (!result.sessions.length) return result.heading;
+    const rows = result.sessions.map(session => `${session.label}${session.current ? '（当前）' : ''} · ${session.detail}`);
+    const instructions = ['发送 /resume <编号> 切换会话，/rename <编号> <别名> 自定义会话名。'];
+    if (result.pages > 1) instructions.push(`第 ${result.page}/${result.pages} 页，发送 /resume list <页码> 查看其他页。`);
+    return [result.heading, ...rows, '', ...instructions].join('\n');
+  }
+
+  async listSessionPage(
+    scope: string,
+    requestedPage: number,
+    profileName?: (instanceId: string) => string,
+    resolveTitle?: (generation: number, conversationId: string, instanceId: string) => Promise<string | undefined>,
+  ): Promise<ChatPageSessionPage> {
     const binding = this.data[scope];
     const sessions = Object.entries(binding?.generations ?? {})
       .flatMap(([key, entry]) => entry.resumeFrom === undefined && entry.conversationId && entry.target
         ? [{ number: Number(key) + 1, lastUsedAt: entry.lastUsedAt, instanceId: entry.target.browserInstanceId }]
         : [])
       .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) || b.number - a.number);
-    if (!binding || sessions.length === 0) return '还没有可恢复的 ChatPage 会话。先发送一条任务消息。';
+    if (!binding || sessions.length === 0) return {
+      heading: '还没有可恢复的 ChatPage 会话。先发送一条任务消息。', page: 1, pages: 0, sessions: [],
+    };
     const current = sourceGeneration(binding, binding.generation) + 1;
     const pages = Math.ceil(sessions.length / SESSIONS_PER_PAGE);
-    const page = Math.min(requestedPage, pages);
+    const page = Math.max(1, Math.min(requestedPage, pages));
     const start = (page - 1) * SESSIONS_PER_PAGE;
     const visible = sessions.slice(start, start + SESSIONS_PER_PAGE);
     if (resolveTitle) {
@@ -438,18 +461,19 @@ export class ChatPageContinuations {
       }
     }
     const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-    const rows = visible.map(session =>
-      `${this.sessionLabel(scope, session.number - 1)}${session.number === current ? '（当前）' : ''}` +
-      `${profileName ? ` · Profile ${profileName(session.instanceId)}` : ''} · ${session.lastUsedAt ? date.format(session.lastUsedAt) : '使用时间未记录'}`);
+    const rows = visible.map(session => ({
+      number: session.number,
+      label: this.sessionLabel(scope, session.number - 1),
+      detail: `${profileName ? `Profile ${profileName(session.instanceId)} · ` : ''}${session.lastUsedAt ? date.format(session.lastUsedAt) : '使用时间未记录'}`,
+      current: session.number === current,
+    }));
     let heading = 'ChatPage 会话 · 下一条消息将开启新会话';
     if (sessions.some(session => session.number === current)) {
       heading = `ChatPage 会话 · 当前为会话 ${current}`;
     } else if (binding.generations[binding.generation]?.attempt) {
       heading = 'ChatPage 会话 · 当前任务受理待核实';
     }
-    const instructions = ['发送 /resume <编号> 切换会话，/rename <编号> <别名> 自定义会话名。'];
-    if (pages > 1) instructions.push(`第 ${page}/${pages} 页，发送 /resume list <页码> 查看其他页。`);
-    return [heading, ...rows, '', ...instructions].join('\n');
+    return { heading, page, pages, sessions: rows };
   }
 
   async resumeSession(scope: string, messageId: string, number: number): Promise<'resumed' | 'duplicate' | 'missing'> {
@@ -469,6 +493,19 @@ export class ChatPageContinuations {
 
   hasMessage(scope: string, messageId: string): boolean {
     return Object.hasOwn(this.data[scope]?.messages ?? {}, messageId);
+  }
+
+  /** Called only with durable proof that no submit marker was written. */
+  async recoverPreparingInput(scope:string,generation:number,ids:string[],browserInstanceId?:string):Promise<boolean> {
+    return this.mutate(scope,binding=>{
+      const current=binding.generations[sourceGeneration(binding,generation)]??(binding.generations[generation]={browserInstanceId});
+      if(current.attempt?.task||current.attempt&&current.attempt.id!==ids[0]||browserInstanceId&&current.target?.browserInstanceId&&current.target.browserInstanceId!==browserInstanceId)return {changed:false,result:false};
+      if(!current.attempt&&ids.some(id=>Object.hasOwn(binding.messages,id)))return {changed:false,result:false};
+      delete current.attempt;
+      for(const id of ids)delete binding.messages[id];
+      if(browserInstanceId&&!current.target)current.browserInstanceId=browserInstanceId;
+      return {changed:true,result:true};
+    });
   }
 
   summary(scope: string, profileName?: (instanceId: string) => string): string | undefined {

@@ -1359,7 +1359,7 @@ function formatDoctorEchoStatus(echoText: string, state: RunState): string {
 
 async function handleHelp(_args: string, ctx: CommandContext): Promise<void> {
   if (ctx.agent.id === 'chatpage') {
-    await reply(ctx, '发送文本继续当前 ChatPage 会话。\n\n- `/profiles` 查看浏览器，`/profile <名称>` 切换浏览器并开启新会话\n- `/new` 或「开启新会话」让下一条消息进入新会话\n- `/sessions` 查看桌面会话，可关注本轮并接收完成通知\n- `/resume` 查看机器人委托会话，`/resume <编号>` 切换\n- 引用机器人的旧回复可直接续聊；`/rename <编号> <别名>` 设置会话别名\n- `/projects` 查看工作目录，`/project <名称或 ID>` 绑定项目\n- `/tabs` 选择标签页，`/shot` 查看截图\n- `/actions` 运行快捷动作，`/pin-action <名称>` 加入手机菜单\n- `/task` 查看任务卡，`/resend` 补发待发送结果\n- `进度` 或 `/status` 查看最近任务\n- `/stop` 请求停止当前任务\n- `/config` 配置消息展示');
+    await reply(ctx, '发送文本继续当前 ChatPage 会话。\n\n- `/profiles` 查看浏览器，`/profile <名称>` 切换浏览器并开启新会话\n- `/new` 或「开启新会话」让下一条消息进入新会话\n- `/sessions` 查看桌面会话，可关注本轮并接收完成通知\n- `/resume` 下拉选择机器人委托会话，`/resume <编号>` 也可切换\n- 引用机器人的旧回复可直接续聊；`/rename <编号> <别名>` 设置会话别名\n- `/projects` 下拉选择项目，`/project <名称或 ID>` 也可绑定项目\n- `/tabs` 选择标签页，`/shot` 查看截图\n- `/actions` 运行快捷动作，`/pin-action <名称>` 加入手机菜单\n- `/task` 查看任务卡，`/resend` 补发待发送结果\n- `进度` 或 `/status` 查看最近任务\n- `/stop` 请求停止当前任务\n- `/config` 配置消息展示');
     return;
   }
   const card = helpCard(ctx.agent.displayName);

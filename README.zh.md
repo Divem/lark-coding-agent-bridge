@@ -21,7 +21,7 @@
 
 ## 接入 ChatPage
 
-ChatPage profile 把机器人所有者在单聊中发送的文本交给本机 ChatPage 内置 Agent 的外部委托网关。启用流式卡片时可看进度，发送「进度」或 `/status` 可看最近一次 Bridge 任务，`/stop` 会请求 ChatPage 停止。电脑、ChatPage daemon 和目标 Chrome 需要在线，普通 ChatPage 侧栏可以关闭。
+ChatPage profile 把已配置使用者在单聊中发送的文本和富文本交给本机 ChatPage 内置 Agent 的外部委托网关，支持 Unicode emoji 和飞书原生表情。启用流式卡片时可看进度，发送「进度」或 `/status` 可看最近一次 Bridge 任务，`/stop` 会请求 ChatPage 停止。电脑、ChatPage daemon 和目标 Chrome 需要在线，普通 ChatPage 侧栏可以关闭。
 
 1. 在 ChatPage 设置中启用外部工具网关，运行 `ms-chatpage gateway pair --name "Lark ChatPage Bridge" --id lark-chatpage` 配对独立客户端。文本委托需要 `browser:delegate` 和 `browser:metadata`；截图另需 `browser:content`；快捷动作另需 `quick-actions:read` 和 `quick-actions:run`。为测试网页配置允许域名。快捷动作列表与续接时的目标页切换需要 ChatPage 0.123.2 或包含相应网关修复的版本。
 2. 在该 Chrome 中打开一个允许域名的网页，执行 `ms-chatpage browser tabs --client lark-chatpage --json` 查标签页 ID；查询标签页时带上设置页复制的 `--instance <id>`，同时确认 `ms-chatpage browser status --client lark-chatpage --json` 中对应实例在线。
@@ -44,6 +44,10 @@ MS_CHATPAGE_CLIENT=lark-chatpage LARK_CHANNEL_CHATPAGE_TAB_ID=42 LARK_CHANNEL_CH
 ```
 
 若希望机器人使用本地项目、命令和 ChatPage 已启用的完整工具集，在 ChatPage 设置的对应客户端授予「完整 ChatPage 委托」。将当前 Bridge Profile 的 `chatpage.mode` 设为 `"full"`，并填写 `chatpage.operatorOpenId`、`clientId` 和 `browserInstanceId`。使用者 ID 取自此飞书应用收到的事件。飞书中用 `/projects` 查看目录，用 `/project <名称或 ID>` 绑定当前会话。新会话默认使用 ChatPage 的默认目录，也可为这个 Bridge Profile 设置 `chatpage.workspaceId`。机器人逐轮以对应客户端查询和停止任务。用 `chatpage.mode: "browser"` 选择浏览器委托。
+
+完整委托可接收图片、文件、音频、视频以及富文本中的附件；需要配套支持 `chatpage_input_asset` 的 ChatPage 扩展、daemon 和 CLI。默认每轮最多 10 件、单件 25 MiB、合计 100 MiB，`attachments.maxFileBytes` 可提高至 ChatPage 的单件 100 MiB 硬上限。任何必要附件失败都会阻止本轮派发。单独的纯文本命令才执行控制；富文本或附件里的 `/new`、`/stop` 作为需求内容。
+
+原件接收与内容理解分别检查：图片需要视觉目标，文本可分页读取，PDF/Office 需要相应原生输入或本机提取器；视频需 ffmpeg/ffprobe，音轨转写还需本机已有的 Whisper 模型。不会自动安装处理器或下载模型；缺能力会明确提示。原生本机 Agent 可用自身文件工具读取受本轮绑定的原件，远程 Runtime 不会收到无效本机路径。当前尚未完成真实飞书桌面/手机验收。
 
 ```json
 "chatpage": {
@@ -88,7 +92,9 @@ MS_CHATPAGE_CLIENT=lark-chatpage LARK_CHANNEL_CHATPAGE_TAB_ID=42 LARK_CHANNEL_CH
 手机端命令与操作：
 
 - `/task` 查看当前会话的任务卡；运行中的卡片显示步骤和耗时，可请求停止或继续追问。
-- `/tabs [页码]` 列出可选网页，点击卡片或发送 `/tab <标签页 ID>` 选中。`/tab default` 清除选择。浏览器委托会持续使用选中的网页，清除后恢复 Bridge 配置的默认标签页。`/shot` 回传目标网页的截图。
+- `/projects` 或不带参数的 `/project` 打开项目下拉选择卡片，选中后自动切换并发送确认，后续任务使用所选项目。也可使用 `/project <项目名称或 ID>`；同名项目用 ID 区分。
+- `/resume` 打开会话下拉选择卡片，选中后切换到对应会话和浏览器 Profile 并发送确认。支持卡片翻页，也可发送 `/resume list <页码>` 或 `/resume <编号>`。
+- `/tabs [页码]` 打开网页下拉选择卡片，选中后绑定网页并发送确认，支持卡片翻页；也可发送 `/tab <标签页 ID>`。`/tab default` 清除选择。浏览器委托会持续使用选中的网页，清除后恢复 Bridge 配置的默认标签页。`/shot` 回传目标网页的截图。
 - `/actions [页码]` 列出并运行快捷动作；也可发送 `/action <名称或 ID>`。`/pin-action <名称或 ID>` 和 `/unpin-action <名称或 ID>` 管理手机菜单里的固定动作。
 - 引用机器人的旧回复发送文本，可续接那条回复所属的会话；`/rename <会话编号> <别名>` 设置列表别名。
 - `/resend` 补发尚未取得飞书回执的结果。超过飞书去重时限后，先核对聊天是否缺失，再用 `/resend force` 以新标识补发。

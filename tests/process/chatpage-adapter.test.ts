@@ -143,6 +143,26 @@ if (!response) {
     expect(observed[2]?.args).toContain('task-sample');
   });
 
+  it('uploads original inputs before dispatch and never sends local paths in the task', async () => {
+    const sha256='a'.repeat(64),metadata={attachmentId:'file-one',name:'input.md',mimeType:'text/markdown',kind:'file' as const,sha256,size:7};
+    const {adapter,calls}=await gateway({status:[ready],'upload-input':[{...metadata,assetId:'input-ready'}],
+      chatpage_delegate:[{...done,conversationId:'external-full-input'}]}, {mode:'full'});
+    const run=adapter.run({runId:'upload',prompt:'Read the attached file',input:{parts:[{type:'text',text:'Read '},{type:'attachment',attachmentId:'file-one'}],attachments:[{...metadata,path:'/private/input.md'}]}});
+    expect(await collect(run.events)).toContainEqual({type:'done',terminationReason:'normal'});
+    const observed=await calls();expect(observed.map(row=>row.key)).toEqual(['status','upload-input','chatpage_delegate']);
+    const task=JSON.parse(observed[2]!.args[observed[2]!.args.indexOf('--args-json')+1]!);
+    expect(task.input.attachments).toEqual([{...metadata,assetId:'input-ready'}]);
+    expect(JSON.stringify(task)).not.toContain('/private/');
+    expect(observed[2]!.input).toBe('Read the attached file');
+  });
+
+  it('failed required uploads do not submit a task', async () => {
+    const {adapter,calls}=await gateway({status:[ready],'upload-input':[{ok:false,code:'INPUT_LIMIT'}]}, {mode:'full'});
+    const run=adapter.run({runId:'failed-upload',prompt:'Read file',input:{parts:[{type:'attachment',attachmentId:'one'}],attachments:[{attachmentId:'one',path:'/private/file',name:'input.txt',mimeType:'text/plain',kind:'file',sha256:'a'.repeat(64),size:1}]}});
+    const events=await collect(run.events);expect(events.some(event=>event.type==='error')).toBe(true);
+    expect((await calls()).map(row=>row.key)).toEqual(['status','upload-input']);
+  });
+
   it('continues after restart and opens an independent conversation at an explicit boundary', async () => {
     const oldId = 'external-task-original';
     const newId = 'external-task-replacement';
@@ -551,9 +571,19 @@ if (!response) {
     const enqueue = vi.fn();
 
     expect(await mobile.command(command('/tabs'), 'dm', enqueue)).toBe(true);
+    expect(send.mock.lastCall?.[1].card).toEqual(expect.objectContaining({ body: { elements: expect.arrayContaining([
+      expect.objectContaining({
+        tag: 'select_static',
+        options: [
+          { text: { tag: 'plain_text', content: '42 · First' }, value: '42' },
+          { text: { tag: 'plain_text', content: '84 · Second' }, value: '84' },
+        ],
+        behaviors: [{ type: 'callback', value: { chatpage: 'tab-select' } }],
+      }),
+    ]) } }));
     const chooseSecond: CardActionEvent = {
       messageId: 'om_1', chatId: 'oc_fixture', operator: { openId: 'owner' },
-      action: { tag: 'button', value: { chatpage: 'choose', index: 1 } },
+      action: { tag: 'select_static', value: { chatpage: 'tab-select' }, option: '84' },
     };
     await mobile.callback(chooseSecond, 'other-dm', enqueue);
     expect(mobile.selectedTab('dm')).toBeUndefined();
@@ -591,7 +621,9 @@ if (!response) {
     }));
     expect(JSON.stringify(profilesCard)).not.toContain('unconfigured');
     const profileMenuId = `om_${sent}`;
-    await mobile.callback({ ...chooseSecond, messageId: profileMenuId }, 'dm', enqueue);
+    await mobile.callback({
+      ...chooseSecond, messageId: profileMenuId, action: { tag: 'button', value: { chatpage: 'choose', index: 1 } },
+    }, 'dm', enqueue);
     expect(send).toHaveBeenLastCalledWith('oc_fixture', {
       text: '已选中 edge-work · 标识末尾 00000002（飞书别名 edge） · 网关离线。',
     }, expect.anything());
@@ -613,6 +645,215 @@ if (!response) {
     expect(mobile.selectedBrowser('dm')).toBe(ready.instances[0]!.id);
     expect(mobile.selectedTab('dm')?.tabId).toBe(84);
     expect((await calls()).filter(call => call.key === 'status')).toHaveLength(7);
+  });
+
+  it('paginates tab dropdowns and rechecks availability before selecting a single-use task tab', async () => {
+    const { adapter } = await gateway({}, { mode: 'full', browserProfiles: { edge: { browserInstanceId: alternateId } } });
+    const identity = { clientId: 'client', browserInstanceId: ready.instances[0]!.id };
+    const tabs = Array.from({ length: 10 }, (_, index) => ({ id: index + 1, title: `网页 ${index + 1}`, host: 'example.com' }));
+    const listing = vi.spyOn(adapter, 'listTabs').mockResolvedValue({ identity, tabs });
+    const dir = await mkdtemp(join(tmpdir(), 'chatpage-tabs-dropdown-'));
+    cleanup.push(dir);
+    const store = new ChatPageContinuations(join(dir, 'bindings.json'));
+    let sent = 0;
+    const send = vi.fn(async (..._args: Parameters<LarkChannel['send']>) => ({ messageId: `om_tabs_${++sent}` }));
+    const mobile = new ChatPageMobile({ send } as unknown as LarkChannel, adapter, store, new ActiveRuns(), () => 'oc_fixture');
+    const enqueue = vi.fn();
+    const select = (messageId: string, option: string): CardActionEvent => ({
+      messageId, chatId: 'oc_fixture', operator: { openId: 'owner' },
+      action: { tag: 'select_static', value: { chatpage: 'tab-select' }, option },
+    });
+    await mobile.command(textMessage('tabs-command', '/tabs'), 'dm', enqueue);
+    const firstPage = `om_tabs_${sent}`;
+    expect(JSON.stringify(send.mock.lastCall?.[1])).toContain('下一页');
+    await mobile.callback(select(firstPage, '1'), 'other-dm', enqueue);
+    expect(store.nextTaskTab('other-dm', identity.browserInstanceId)).toBeUndefined();
+    await mobile.callback({
+      messageId: firstPage, chatId: 'oc_fixture', operator: { openId: 'owner' },
+      action: { tag: 'button', value: { chatpage: 'tab-page', index: 2 } },
+    }, 'dm', enqueue);
+    const secondPage = `om_tabs_${sent}`;
+    expect(send.mock.lastCall?.[1]).toEqual({ card: expect.objectContaining({ body: { elements: expect.arrayContaining([
+      expect.objectContaining({ tag: 'select_static', options: [
+        { text: { tag: 'plain_text', content: '9 · 网页 9' }, value: '9' },
+        { text: { tag: 'plain_text', content: '10 · 网页 10' }, value: '10' },
+      ] }),
+    ]) } }) });
+    await mobile.callback(select(secondPage, '1'), 'dm', enqueue);
+    expect(store.nextTaskTab('dm', identity.browserInstanceId)).toBeUndefined();
+    await mobile.callback(select(secondPage, '10'), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: '下一条文本任务将使用网页 10。' }, expect.anything());
+    expect(await mobile.takeTaskTab('dm')).toEqual({ ...identity, tabId: 10 });
+    expect(await mobile.takeTaskTab('dm')).toBeUndefined();
+    listing.mockResolvedValue({ identity, tabs: tabs.filter(tab => tab.id !== 9) });
+    await mobile.callback(select(secondPage, '9'), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: '该标签页已不可用，请重新发送 /tabs。' }, expect.anything());
+    expect(store.nextTaskTab('dm', identity.browserInstanceId)).toBeUndefined();
+    await store.switchBrowserProfile('dm', 'switch-edge', alternateId, identity.browserInstanceId);
+    await mobile.callback(select(secondPage, '10'), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: '浏览器 Profile 已切换，请重新发送 /tabs。' }, expect.anything());
+    expect(enqueue).not.toHaveBeenCalled();
+    listing.mockResolvedValue({ identity, tabs: [] });
+    await mobile.command(textMessage('empty-tabs', '/tabs'), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: '当前窗口没有可选网页标签。' }, expect.anything());
+  });
+
+  it('selects a project from a dropdown and rejects stale or unavailable choices', async () => {
+    const { adapter } = await gateway({}, { mode: 'full' });
+    const projects = [
+      { id: 'workspace-000000000000000000000001', name: 'Docs', isDefault: true },
+      { id: 'workspace-000000000000000000000002', name: 'Repository', isDefault: false },
+      { id: 'workspace-000000000000000000000003', name: 'Repository', isDefault: false },
+    ];
+    const listing = vi.spyOn(adapter, 'listWorkspaces').mockResolvedValue(projects);
+    const dir = await mkdtemp(join(tmpdir(), 'chatpage-project-menu-'));
+    cleanup.push(dir);
+    const path = join(dir, 'binding.json');
+    const store = new ChatPageContinuations(path);
+    await store.selectWorkspace('dm', projects[0]!.id);
+    let sent = 0;
+    const send = vi.fn(async (..._args: Parameters<LarkChannel['send']>) => ({ messageId: `om_project_${++sent}` }));
+    const mobile = new ChatPageMobile({ send } as unknown as LarkChannel, adapter, store, new ActiveRuns(), () => 'oc_fixture');
+    const enqueue = vi.fn();
+    const command = (content: string) => textMessage(`command_${sent}`, content);
+    const choose = (messageId: string, option: string): CardActionEvent => ({
+      messageId, chatId: 'oc_fixture', operator: { openId: 'owner' },
+      action: { tag: 'select_static', value: { chatpage: 'project' }, option },
+    });
+
+    expect(await mobile.command(command('/projects'), 'dm', enqueue)).toBe(true);
+    const menuId = `om_project_${sent}`;
+    expect(send.mock.lastCall?.[1]).toEqual({ card: expect.objectContaining({
+      body: { elements: expect.arrayContaining([
+        expect.objectContaining({
+          tag: 'select_static', initial_option: projects[0]!.id,
+          options: [
+            { text: { tag: 'plain_text', content: 'Docs（默认）' }, value: projects[0]!.id },
+            { text: { tag: 'plain_text', content: `Repository · ${projects[1]!.id}` }, value: projects[1]!.id },
+            { text: { tag: 'plain_text', content: `Repository · ${projects[2]!.id}` }, value: projects[2]!.id },
+          ],
+          behaviors: [{ type: 'callback', value: { chatpage: 'project' } }],
+        }),
+      ]) },
+    }) });
+    await mobile.callback(choose(menuId, projects[2]!.id), 'other-dm', enqueue);
+    expect(store.selectedWorkspace('other-dm', 0)).toBeUndefined();
+    await mobile.callback(choose(menuId, 'workspace-not-in-menu'), 'dm', enqueue);
+    expect(store.selectedWorkspace('dm', 0)).toBe(projects[0]!.id);
+    await mobile.callback(choose(menuId, projects[2]!.id), 'dm', enqueue);
+    expect(store.selectedWorkspace('dm', 0)).toBe(projects[2]!.id);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', {
+      text: '已切换到项目「Repository」，当前会话的后续任务将使用该项目。',
+    }, { replyTo: menuId });
+    const restored = new ChatPageContinuations(path);
+    await restored.load();
+    expect(restored.selectedWorkspace('dm', 0)).toBe(projects[2]!.id);
+    expect(enqueue).not.toHaveBeenCalled();
+
+    await mobile.command(command('/project'), 'dm', enqueue);
+    const nextMenuId = `om_project_${sent}`;
+    expect(JSON.stringify(send.mock.lastCall?.[1])).toContain(`"initial_option":"${projects[2]!.id}"`);
+    listing.mockResolvedValue([projects[0]!]);
+    await mobile.callback(choose(nextMenuId, projects[1]!.id), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: '该项目已不可用，请重新发送 /projects。' }, expect.anything());
+    expect(store.selectedWorkspace('dm', 0)).toBe(projects[2]!.id);
+
+    await store.switchSession('dm', 'new-session');
+    await mobile.callback(choose(nextMenuId, projects[0]!.id), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', {
+      text: '浏览器 Profile 或会话已切换，请重新发送 /projects。',
+    }, expect.anything());
+    expect(store.selectedWorkspace('dm', 1)).toBeUndefined();
+    listing.mockResolvedValue([]);
+    await mobile.command(command('/projects'), 'dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: '请先在 ChatPage 注册工作目录。' }, expect.anything());
+  });
+
+  it('paginates resume choices and resumes the selected conversation and Profile without dispatching a task', async () => {
+    const { adapter } = await gateway({}, { browserProfiles: { edge: { browserInstanceId: alternateId } } });
+    const dir = await mkdtemp(join(tmpdir(), 'chatpage-resume-menu-'));
+    cleanup.push(dir);
+    const path = join(dir, 'binding.json');
+    const store = new ChatPageContinuations(path);
+    const defaultId = ready.instances[0]!.id;
+    for (let index = 0; index < 12; index++) {
+      if (index === 11) await store.switchBrowserProfile('dm', 'edge-session', alternateId, defaultId);
+      else if (index) await store.switchSession('dm', `new-session-${index}`);
+      const turn = store.turn('dm', store.generation('dm'), [`task-${index}`]);
+      await turn.prepare({ clientId: 'client', browserInstanceId: index === 11 ? alternateId : defaultId });
+      await turn.reserve();
+      const task = { taskId: `task-${index}`, conversationId: `conversation-${index}`, status: 'completed' };
+      await turn.accepted(task);
+      await turn.settled(task);
+    }
+    await store.renameSession('dm', 1, '历史项目');
+    const titleLookup = vi.spyOn(adapter, 'sessionTitles').mockResolvedValue(Object.fromEntries(
+      Array.from({ length: 12 }, (_, index) => [`conversation-${index}`, `桌面任务 ${index + 1}`]),
+    ));
+    let sent = 0;
+    const send = vi.fn(async (..._args: Parameters<LarkChannel['send']>) => ({ messageId: `om_resume_${++sent}` }));
+    const mobile = new ChatPageMobile({ send } as unknown as LarkChannel, adapter, store, new ActiveRuns(), () => 'oc_fixture');
+    const enqueue = vi.fn();
+    const select = (messageId: string, option: string, token: string): CardActionEvent => ({
+      messageId, chatId: 'oc_fixture', operator: { openId: 'owner' }, raw: { token },
+      action: { tag: 'select_static', value: { chatpage: 'resume' }, option },
+    });
+
+    expect(await mobile.command(textMessage('resume-command', '/resume'), 'dm', enqueue)).toBe(true);
+    const firstPage = `om_resume_${sent}`;
+    expect(send.mock.lastCall?.[1]).toEqual({ card: expect.objectContaining({
+      body: { elements: expect.arrayContaining([
+        expect.objectContaining({
+          tag: 'select_static', initial_option: '12',
+          options: expect.arrayContaining([
+            { text: { tag: 'plain_text', content: expect.stringContaining('会话 12 · 桌面任务 12 · Profile edge') }, value: '12' },
+          ]),
+          behaviors: [{ type: 'callback', value: { chatpage: 'resume' } }],
+        }),
+      ]) },
+    }) });
+    expect(JSON.stringify(send.mock.lastCall?.[1])).toContain('下一页');
+    expect(titleLookup).toHaveBeenCalledTimes(2);
+    await mobile.callback(select(firstPage, '12', 'foreign'), 'other-dm', enqueue);
+    expect(store.currentConversationId('other-dm')).toBeUndefined();
+    await mobile.callback(select(firstPage, '1', 'not-on-page'), 'dm', enqueue);
+    expect(store.currentConversationId('dm')).toBe('conversation-11');
+
+    await mobile.callback({
+      messageId: firstPage, chatId: 'oc_fixture', operator: { openId: 'owner' },
+      action: { tag: 'button', value: { chatpage: 'resume-page', index: 2 } },
+    }, 'dm', enqueue);
+    const secondPage = `om_resume_${sent}`;
+    expect(JSON.stringify(send.mock.lastCall?.[1])).toContain('历史项目');
+    expect(JSON.stringify(send.mock.lastCall?.[1])).toContain('上一页');
+    const queuedGeneration = store.generation('dm');
+    store.markQueued('dm', queuedGeneration);
+    const firstSelection = select(secondPage, '1', 'select-first');
+    await mobile.callback(firstSelection, 'dm', enqueue);
+    expect(store.currentConversationId('dm')).toBe('conversation-0');
+    expect(mobile.selectedBrowser('dm')).toBe(defaultId);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', {
+      text: '下一条消息将继续会话 1「历史项目」（default）。已收到的任务仍在原会话中处理。',
+    }, { replyTo: secondPage });
+    const generation = store.generation('dm');
+    await mobile.callback(firstSelection, 'dm', enqueue);
+    expect(store.generation('dm')).toBe(generation);
+    const queued = store.turn('dm', queuedGeneration, ['queued-task']);
+    expect(await queued.prepare({ clientId: 'client', browserInstanceId: alternateId })).toMatchObject({ conversationId: 'conversation-11' });
+
+    await mobile.callback(select(secondPage, '2', 'select-second'), 'dm', enqueue);
+    expect(store.currentConversationId('dm')).toBe('conversation-1');
+    await mobile.callback(select(secondPage, '1', 'select-first-again'), 'dm', enqueue);
+    expect(store.currentConversationId('dm')).toBe('conversation-0');
+    const restored = new ChatPageContinuations(path);
+    await restored.load();
+    expect(restored.currentConversationId('dm')).toBe('conversation-0');
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(await mobile.command(textMessage('numeric-resume', '/resume 2'), 'dm', enqueue)).toBe(false);
+    await mobile.command(textMessage('empty-resume', '/resume'), 'empty-dm', enqueue);
+    expect(send).toHaveBeenLastCalledWith('oc_fixture', {
+      text: '还没有可恢复的 ChatPage 会话。先发送一条任务消息。',
+    }, expect.anything());
   });
 
   it('accepts JPEG screenshots from ChatPage', async () => {
@@ -668,9 +909,15 @@ if (!response) {
     await vi.waitFor(() => expect(store.repliedGeneration('dm', 'om_task')).toBe(0));
     expect(fake.createCard).toHaveBeenCalledWith(expect.objectContaining({ body: expect.objectContaining({
       elements: expect.arrayContaining([
-        expect.objectContaining({ text: expect.objectContaining({ content: expect.stringMatching(/^运行中 · 耗时 \d+ 秒$/) }) }),
+        expect.objectContaining({ text: expect.objectContaining({ content: expect.stringMatching(/^运行中 · 耗时 \d+ 秒$/), text_color: 'blue' }) }),
         expect.objectContaining({ text: expect.objectContaining({ content: expect.stringContaining('ego-work · 标识 c123****0903cac3（飞书别名 default）') }) }),
-        expect.objectContaining({ tag: 'button', text: expect.objectContaining({ content: '停止' }) }),
+        expect.objectContaining({
+          tag: 'column_set', flex_mode: 'none',
+          columns: [
+            expect.objectContaining({ elements: [expect.objectContaining({ tag: 'button', text: expect.objectContaining({ content: '停止' }) })] }),
+            expect.objectContaining({ elements: [expect.objectContaining({ tag: 'button', text: expect.objectContaining({ content: '继续追问' }) })] }),
+          ],
+        }),
       ]),
     }) }));
     expect(JSON.stringify(vi.mocked(fake.createCard).mock.calls[0])).not.toContain('已执行');
@@ -695,7 +942,7 @@ if (!response) {
     await vi.waitFor(() => expect(fake.updateCardById).toHaveBeenCalledTimes(2));
     const completed = vi.mocked(fake.updateCardById).mock.calls.at(-1);
     expect(completed).toContainEqual(expect.objectContaining({ body: { elements: expect.arrayContaining([
-      expect.objectContaining({ text: { tag: 'plain_text', content: expect.stringMatching(/^已完成 · 耗时 \d+ 秒$/) } }),
+      expect.objectContaining({ text: { tag: 'plain_text', content: expect.stringMatching(/^已完成 · 耗时 \d+ 秒$/), text_color: 'green' } }),
       expect.objectContaining({
         tag: 'collapsible_panel',
         expanded: false,
@@ -806,7 +1053,9 @@ if (!response) {
     ] } });
     await vi.waitFor(() => expect(createCard).toHaveBeenCalledOnce());
     const output = createCard.mock.calls[0]![0] as { body: { elements: object[] } };
-    expect(output.body.elements[2]).toEqual({ tag: 'div', text: { tag: 'plain_text', content: expect.stringContaining(`${statusLabel} · 耗时`) } });
+    expect(output.body.elements[2]).toEqual({ tag: 'div', text: {
+      tag: 'plain_text', content: expect.stringContaining(`${statusLabel} · 耗时`), text_color: status === 'failed' ? 'red' : 'grey',
+    } });
     if (reason) expect(output.body.elements[3]).toEqual({ tag: 'div', text: { tag: 'plain_text', content: reason } });
     expect(output.body.elements).toContainEqual(expect.objectContaining({
       tag: 'collapsible_panel', expanded: false,
@@ -1005,7 +1254,10 @@ if (!response) {
     await mobile.callback(click(recoveryId, action), 'dm', enqueued);
     if (action === 'recovery-tabs') {
       expect(enqueued).not.toHaveBeenCalled();
-      await mobile.callback(click(`om_${sent}`, 'choose', 0), 'dm', enqueued);
+      await mobile.callback({
+        ...click(`om_${sent}`, 'tab-select'),
+        action: { tag: 'select_static', value: { chatpage: 'tab-select' }, option: String(newTab.tabId) },
+      }, 'dm', enqueued);
     }
     const tab = action === 'recovery-tabs' ? newTab : undefined;
     const dispatch = { tab, workspaceId, replyTo: recoveryId };

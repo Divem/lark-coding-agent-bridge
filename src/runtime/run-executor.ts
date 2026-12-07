@@ -23,6 +23,7 @@ export interface SubmitRunInput {
   threadId?: string;
   model?: string;
   images?: readonly string[];
+  input?: AgentRunOptions['input'];
   stopGraceMs?: number;
   nowait?: boolean;
   observability?: {
@@ -103,6 +104,7 @@ export class RunExecutor {
       threadId: input.threadId,
       model: input.model,
       images: input.images,
+      input: input.input,
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
       stopGraceMs: input.stopGraceMs,

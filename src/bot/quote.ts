@@ -2,10 +2,23 @@ import type {
   ApiMessageItem,
   LarkChannel,
   RawMessageEvent,
+  NormalizedMessage,
 } from '@larksuite/channel';
 import { normalize } from '@larksuite/channel';
 import { log } from '../core/logger';
 import { expandInteractiveCard } from './interactive-card';
+
+/** Only the authenticated app's same-chat, same-user original may supply resources. */
+export async function fetchOwnerQuotedInput(channel:LarkChannel,message:NormalizedMessage):Promise<NormalizedMessage|undefined> {
+  if(!message.replyToMessageId)return undefined;
+  const items=await channel.fetchRawMessage(message.replyToMessageId);
+  const original=items.find(item=>item.message_id===message.replyToMessageId);
+  if(!original)throw new Error('Quoted original is unavailable');
+  const data=original as ApiMessageItem & {chat_id?:string};
+  if(original.sender?.sender_type==='app')return undefined;
+  if(data.chat_id!==message.chatId||original.sender?.id!==message.senderId||original.sender?.sender_type!=='user')throw new Error('Quoted original is not owned by this sender');
+  return normalize({sender:{sender_id:{open_id:message.senderId},sender_type:'user'},message:{message_id:original.message_id!,chat_id:message.chatId,chat_type:'p2p',message_type:original.msg_type??'text',content:original.body?.content??''}} as RawMessageEvent,{botIdentity:channel.botIdentity??{openId:'',name:''},includeRaw:true});
+}
 
 export interface QuotedContext {
   messageId: string;

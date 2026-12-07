@@ -14,6 +14,7 @@ export interface AttachmentCandidate {
   sourceMessageId: string;
   sourceFileKey: string;
   originalName?: string;
+  failure?: string;
 }
 
 export interface NormalizedAttachment extends AttachmentCandidate {
@@ -24,6 +25,8 @@ export interface NormalizedAttachment extends AttachmentCandidate {
 }
 
 export interface AttachmentPolicyOptions {
+  allowMedia?: boolean;
+  required?: boolean;
   maxCount: number;
   maxBytes: number;
   maxFileBytes: number;
@@ -51,6 +54,14 @@ const MIME_EXT: Record<string, string> = {
   'text/plain': 'txt',
   'text/markdown': 'md',
   'application/json': 'json',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
 };
 
 export function normalizeAttachments(
@@ -65,9 +76,9 @@ export function normalizeAttachments(
     const base = {
       ...candidate,
       path: candidate.absPath,
-      requiredness: 'optional' as const,
+      requiredness: options.required ? 'required' as const : 'optional' as const,
     };
-    const early = earlyDecision(candidate);
+    const early = candidate.failure ? {decision:'rejected' as const,rejectionReason:candidate.failure} : earlyDecision(candidate,options.allowMedia);
     if (early) return { ...base, ...early };
 
     if (acceptedCount >= policy.maxCount) {
@@ -122,11 +133,12 @@ export function toPromptAttachment(attachment: NormalizedAttachment): BridgeProm
 
 function earlyDecision(
   candidate: AttachmentCandidate,
+  allowMedia = false,
 ): Pick<NormalizedAttachment, 'decision' | 'rejectionReason'> | undefined {
   if (candidate.kind === 'sticker') {
     return { decision: 'skipped', rejectionReason: 'sticker' };
   }
-  if (candidate.kind === 'audio' || candidate.kind === 'video') {
+  if (!allowMedia && (candidate.kind === 'audio' || candidate.kind === 'video')) {
     return { decision: 'skipped', rejectionReason: 'unsupported-kind' };
   }
   if (candidate.kind === 'image' && !IMAGE_MIME_EXT[candidate.mime.toLowerCase()]) {

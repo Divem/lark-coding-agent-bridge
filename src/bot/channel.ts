@@ -70,6 +70,9 @@ import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
+import { isChatPageTask, isStandaloneCommand, normalizeRichMessage, richInputIssue, taskInput, taskText } from './rich-input';
+import { fetchOwnerQuotedInput } from './quote';
+import { InputPreparationJournal } from '../agent/chatpage/input-journal';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
 import {
@@ -80,6 +83,7 @@ import {
 } from './cot';
 
 const DEBOUNCE_MS = 600;
+const inputPreparations=new Map<string,AbortController>();
 const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
 
@@ -284,6 +288,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
   const channel = createLarkChannel(opts);
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
+  const inputJournal=agent instanceof ChatPageAdapter?new InputPreparationJournal(join(media.directory,'input-preparations')):undefined;
   const mobile = continuations && agent instanceof ChatPageAdapter
     ? new ChatPageMobile(channel, agent, continuations, activeRuns, scope => {
         const [, , , chatId, senderId] = JSON.parse(scope) as string[];
@@ -332,7 +337,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         }
         // Name new sessions after their first task so /resume listings stay readable
         // when the desktop title lookup is unavailable (no history grant, offline).
-        if (continuations && firstMsg.rawContentType === 'text' && firstMsg.content.trim()) {
+        if (continuations && isChatPageTask(firstMsg) && firstMsg.content.trim()) {
           void continuations.stageSessionPreview(continuationScope(firstMsg), generation ?? 0, firstMsg.content)
             .catch(() => undefined);
         }
@@ -343,6 +348,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessionCatalog,
           workspaces,
           media,
+          inputJournal,
           batch,
           controls,
           cotClient,
@@ -357,6 +363,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       } catch (err) {
         log.fail('flush', err);
       } finally {
+        let retained=false;
+        if(inputJournal&&batch.some(message=>message.resources.length)) {
+          try {
+            const ids=new Set(batch.map(message=>message.messageId));
+            retained=(await inputJournal.load()).some(row=>['queued','preparing','uploading','submitting'].includes(row.phase)&&row.source.messages.some(message=>ids.has(message.messageId)));
+          }catch{retained=true;}
+        }
+        if(!retained)await media.releaseMessages(batch.flatMap(message=>[message.messageId,...message.resources.map(resource=>(resource as {sourceMessageId?:string}).sourceMessageId??message.messageId)])).catch(()=>{});
         pending.unblock(scope);
         log.info('flush', 'end');
       }
@@ -374,6 +388,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           chatModeCache, logThreadModeOverride, executor, pool,
           continuations,
           mobile,
+          inputJournal,
           chatpageScope: continuations ? continuationScope(msg) : undefined,
         }),
       ).catch((err) => log.fail('intake', err));
@@ -524,6 +539,19 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     appId: cfg.accounts.app.id,
   });
   await ownerRefresh.start();
+  if(inputJournal&&continuations&&controls.profileConfig.chatpage?.mode==='full') {
+    const records=await inputJournal.load().catch(error=>{log.fail('input-recovery',error);return [];});const recovered=new Set<string>();
+    for(const record of records.sort((a,b)=>b.source.messages.length-a.source.messages.length)) {
+      if(!['queued','preparing','uploading'].includes(record.phase)||Date.now()-record.updatedAt>3600000)continue;
+      const {source}=record,first=source.messages[0];if(!first||source.scope!==continuationScope(first))continue;
+      if(source.messages.some(message=>message.chatType!=='p2p'||message.chatId!==first.chatId||message.senderId!==first.senderId||!canUseDm(controls.profileConfig,controls,message.senderId).ok||recovered.has(message.messageId)))continue;
+      const ids=source.messages.map(message=>message.messageId);
+      if(records.some(other=>other.source.messages.some(message=>ids.includes(message.messageId))&&!['queued','preparing','uploading'].includes(other.phase)))continue;
+      if(!record.target||agent instanceof ChatPageAdapter&&record.target.clientId!==agent.gatewayClientId)continue;
+      if(!await continuations.recoverPreparingInput(source.scope,source.generation,ids,record.target?.browserInstanceId))continue;
+      for(const message of source.messages){recovered.add(message.messageId);pending.push(first.chatId,message,source.generation,source.dispatch);}
+    }
+  }
   mobile?.recover();
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
 
@@ -563,6 +591,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     channel,
     disconnect: async () => {
       activeRuns.pauseNewRuns('bridge-disconnect');
+      for(const [key,preparation]of inputPreparations)if(JSON.parse(key)[0]===controls.profile)preparation.abort(Object.assign(new Error('Bridge disconnected'),{code:'BRIDGE_DISCONNECTED'}));
       ownerRefresh.stop();
       knownChatsRefresh.stop();
       keepalive.stop();
@@ -667,6 +696,7 @@ async function sendForwardFetchFailedHint(
 }
 
 interface IntakeDeps {
+  inputJournal?:InputPreparationJournal;
   channel: LarkChannel;
   agent: AgentAdapter;
   sessions: SessionStore;
@@ -709,6 +739,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     continuations,
     mobile,
     chatpageScope,
+    inputJournal,
   } = deps;
   if (controls.profileConfig.agentKind === 'chatpage' && (
     msg.chatType !== 'p2p' || !canUseDm(controls.profileConfig, controls, msg.senderId).ok
@@ -738,7 +769,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   // Carry the (possibly backfilled) threadId on the message so the batched
   // flush — which reads `firstMsg.threadId` for reply routing and topic scope —
   // sees it.
-  const emsg: NormalizedMessage = threadId === msg.threadId ? msg : { ...msg, threadId };
+  let emsg: NormalizedMessage = normalizeRichMessage(threadId === msg.threadId ? msg : { ...msg, threadId });
   // Some groups are converted into topic groups after creation. In that state
   // getChatMode can lag behind the message event shape, so threadId is the
   // stronger signal for topic-scoped sessions and reply routing.
@@ -782,6 +813,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       );
     }
     return;
+  }
+
+  if(controls.profileConfig.agentKind==='chatpage'&&isStandaloneCommand(emsg)&&/^\/stop$/i.test(emsg.content.trim())) {
+    const preparation=inputPreparations.get(JSON.stringify([controls.profile,scope]));
+    if(preparation){preparation.abort();await channel.send(emsg.chatId,{text:'已停止附件接收，本轮尚未派发。'},{replyTo:emsg.messageId});return;}
+  }
+  if(controls.profileConfig.agentKind==='chatpage') {
+    const issue=richInputIssue(emsg);if(issue){await channel.send(emsg.chatId,{text:issue},{replyTo:emsg.messageId});return;}
+  }
+  if(controls.profileConfig.agentKind==='chatpage'&&emsg.resources.length&&controls.profileConfig.chatpage?.mode!=='full') {
+    await channel.send(emsg.chatId,{text:'附件需要完整 ChatPage 委托授权，请启用完整委托后重新发送。'},{replyTo:emsg.messageId});return;
   }
 
   // Group-mention policy. p2p is always unrestricted; in groups (regular and
@@ -833,7 +875,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         workspaceId: continuations.selectedWorkspace(chatpageScope, generation),
       });
     };
-    if (await mobile?.command(emsg, chatpageScope, enqueue)) return;
+    if (isStandaloneCommand(emsg) && await mobile?.command(emsg, chatpageScope, enqueue)) return;
     const sessionCommand = parseChatPageSessionCommand(emsg);
     if (sessionCommand) {
       let reply: string | undefined;
@@ -884,13 +926,30 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     const quoted = emsg.replyToMessageId
       ? continuations.repliedGeneration(chatpageScope, emsg.replyToMessageId)
       : undefined;
-    if (emsg.rawContentType === 'text' && !emsg.resources.length && quoted !== undefined) {
-      enqueue(emsg, { tab: await mobile?.takeTaskTab(chatpageScope, quoted) });
+    if(emsg.replyToMessageId&&quoted===undefined&&typeof channel.fetchRawMessage==='function') {
+      try {
+        const original=await fetchOwnerQuotedInput(channel,emsg);
+        if(original&&richInputIssue(original))throw new Error('Quoted input could not be completely parsed');
+        if(original?.resources.length) {
+          emsg={...emsg,content:normalizeRichMessage(original).content+'\n\n'+emsg.content,resources:[...original.resources.map(resource=>({...resource,sourceMessageId:original.messageId})),...emsg.resources]};
+          if(controls.profileConfig.chatpage?.mode!=='full'){await channel.send(emsg.chatId,{text:'引用的附件需要完整 ChatPage 委托授权。'},{replyTo:emsg.messageId});return;}
+        }
+      }catch {await channel.send(emsg.chatId,{text:'引用的原消息暂时无法读取，请重发该附件。'},{replyTo:emsg.messageId});return;}
+    }
+    if (isChatPageTask(emsg) && quoted !== undefined) {
+      const dispatch={tab:await mobile?.takeTaskTab(chatpageScope,quoted),workspaceId:continuations.selectedWorkspace(chatpageScope,quoted)};
+      if(emsg.resources.length&&inputJournal) {
+        const browserInstanceId=continuations.browserInstance(chatpageScope,quoted)??controls.profileConfig.chatpage?.browserInstanceId;
+        const clientId=agent instanceof ChatPageAdapter?agent.gatewayClientId:undefined;
+        try{await inputJournal.queue({scope:chatpageScope,generation:quoted,messages:[emsg],dispatch},browserInstanceId&&clientId?{clientId,browserInstanceId}:undefined);}
+        catch(error){log.fail('input-intake',error);await channel.send(emsg.chatId,{text:'附件接收记录无法保存，本轮尚未派发。请检查本机缓存与准备记录后重试。'},{replyTo:emsg.messageId});return;}
+      }
+      enqueue(emsg, dispatch);
       return;
     }
   }
 
-  const handled = await tryHandleCommand({
+  const handled = (controls.profileConfig.agentKind !== 'chatpage' || isStandaloneCommand(emsg)) && await tryHandleCommand({
     channel,
     msg: emsg,
     scope,
@@ -937,7 +996,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
 
   const generation = continuations && chatpageScope ? continuations.generation(chatpageScope) : undefined;
-  const isTextTask = emsg.rawContentType === 'text' && !emsg.resources.length;
+  const isTextTask = isChatPageTask(emsg);
   if (generation !== undefined && chatpageScope && isTextTask) {
     continuations?.markQueued(chatpageScope, generation);
   }
@@ -947,11 +1006,18 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         workspaceId: continuations.selectedWorkspace(chatpageScope, generation ?? 0),
       }
     : undefined;
+  if(inputJournal&&chatpageScope&&emsg.resources.length) {
+    const browserInstanceId=continuations?.browserInstance(chatpageScope,generation??0)??mobile?.selectedBrowser(chatpageScope)??controls.profileConfig.chatpage?.browserInstanceId;
+    const clientId=agent instanceof ChatPageAdapter?agent.gatewayClientId:undefined;
+    try{await inputJournal.queue({scope:chatpageScope,generation:generation??0,messages:[emsg],dispatch},browserInstanceId&&clientId?{clientId,browserInstanceId}:undefined);}
+    catch(error){log.fail('input-intake',error);await channel.send(emsg.chatId,{text:'附件接收记录无法保存，本轮尚未派发。请检查本机缓存与准备记录后重试。'},{replyTo:emsg.messageId});return;}
+  }
   const size = pending.push(scope, emsg, generation, dispatch);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
 
 interface RunBatchDeps {
+  inputJournal?:InputPreparationJournal;
   channel: LarkChannel;
   executor: RunExecutor;
   sessions: SessionStore;
@@ -996,17 +1062,35 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const threadId = firstMsg.threadId;
 
   if (controls.profileConfig.agentKind === 'chatpage' && batch.some((message) =>
-    message.rawContentType !== 'text' || message.resources.length ||
+    !isChatPageTask(message) || (message.resources.length&&controls.profileConfig.chatpage?.mode!=='full') ||
     message.chatType !== 'p2p' || !canUseDm(controls.profileConfig, controls, message.senderId).ok
   )) {
-    await channel.send(chatId, { markdown: 'ChatPage Bridge 仅接受机器人所有者的单聊文本任务。' }, { replyTo: lastMsg.messageId });
+    await channel.send(chatId, { markdown: 'ChatPage Bridge 仅接受已配置使用者的受支持单聊任务；本消息格式或附件暂不可用。' }, { replyTo: lastMsg.messageId });
     return;
   }
 
   const resourceItems = batch.flatMap((m) =>
-    m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
+    m.resources.map((r) => ({ messageId: (r as {sourceMessageId?:string}).sourceMessageId??m.messageId, resource: r })),
   );
-  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
+  const fullInputs=controls.profileConfig.agentKind==='chatpage';
+  const recovery=deps.chatpageMobile?{scope:deps.chatpageMobile.scope,generation:deps.chatpageMobile.generation,messages:batch,dispatch:deps.chatpageBinding?.dispatch}:undefined;
+  if(resourceItems.length&&recovery)await deps.inputJournal?.update(recovery,'preparing');
+  const preparation=new AbortController(),preparationKey=JSON.stringify([controls.profile,scope]);
+  if(resourceItems.length&&fullInputs) {
+    inputPreparations.set(preparationKey,preparation);
+    await channel.send(chatId,{text:`正在接收 ${resourceItems.length} 个附件…`},{replyTo:lastMsg.messageId}).catch(()=>{});
+  }
+  let attachments:LocalAttachment[];
+  try {attachments=await media.resolve(resourceItems,{...controls.profileConfig.attachments,...(fullInputs?{allowMedia:true,required:true}:{}),signal:preparation.signal});preparation.signal.throwIfAborted();}
+  catch(error){if(recovery)await deps.inputJournal?.update(recovery,preparation.signal.reason?.code==='BRIDGE_DISCONNECTED'?'queued':preparation.signal.aborted?'cancelled':'failed');if(!preparation.signal.aborted)await channel.send(chatId,{text:error instanceof Error?error.message:'附件接收失败，请重发。'},{replyTo:lastMsg.messageId});return;}
+  finally{if(inputPreparations.get(preparationKey)===preparation)inputPreparations.delete(preparationKey);}
+  const failed=attachments.filter(attachment=>attachment.decision!=='accepted');
+  if(fullInputs&&(failed.length||attachments.length!==resourceItems.length)) {
+    if(recovery)await deps.inputJournal?.update(recovery,'failed');
+    await channel.send(chatId,{text:'附件未准备完成，本轮尚未派发。\n'+failed.map(item=>`${item.originalName??item.kind}：${item.rejectionReason??'类型不可用'}`).join('\n')},{replyTo:lastMsg.messageId});return;
+  }
+  const richInput=fullInputs?taskInput(batch,attachments):undefined;
+  if(richInput)richInput.recovery=recovery;
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
     for (const attachment of attachments) {
@@ -1089,7 +1173,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     : undefined;
 
   const prompt = agentKind === 'chatpage'
-    ? batch.map((message) => message.content).join('\n\n')
+    ? richInput?taskText(richInput):batch.map((message) => message.content).join('\n\n')
     : buildPrompt(batch, attachments, quotes, topicContext, channel.botIdentity, extraInstructions);
   log.info('prompt', 'built', {
     promptChars: prompt.length,
@@ -1130,6 +1214,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     scope: scopeContext,
     prompt,
     attachments: attachments.map(toPolicyAttachment),
+    input: richInput,
     access: accessDecision,
     capability,
     profileConfig: controls.profileConfig,

@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { readFile, readdir, rm, stat, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gcMediaCache, MediaCache } from '../../../src/media/cache.js';
+import { downloadBounded } from '../../../src/media/bounded-download.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -106,26 +108,36 @@ describe('hash media attachment resolver', () => {
       { imageMaxBytes: bytes.length - 1, cacheMaxBytes: bytes.length - 1 },
     );
 
-    expect(attachment).toMatchObject({
-      decision: 'rejected',
-      rejectionReason: 'image-too-large',
-    });
-    await expect(stat(attachment!.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(attachment).toMatchObject({decision:'rejected',rejectionReason:expect.stringContaining('上限')});
+    expect((await readdir(root)).filter(name=>!name.endsWith('.json'))).toEqual([]);
+  });
+
+  it('keeps pinned originals through GC and rejects new input when protected cache is full',async()=>{
+    const root=await tempDir(),bytes=Buffer.from('protected');
+    const first=new MediaCache(fakeChannel(bytes),root);
+    const [original]=await first.resolve([{messageId:'pinned',resource:{type:'image',fileKey:'one'} as never}],{required:true,cacheMaxBytes:4096});
+    const oldTime=new Date(Date.now()-10000);await utimes(original!.absPath,oldTime,oldTime);await gcMediaCache(1000,root);
+    expect((await stat(original!.absPath)).size).toBe(bytes.length);
+    const second=new MediaCache(fakeChannel(Buffer.from('new-resource')),root);
+    await expect(second.resolve([{messageId:'new',resource:{type:'image',fileKey:'two'} as never}],{required:true,cacheMaxBytes:bytes.length+1})).rejects.toThrow('缓存空间不足');
+    expect(await readFile(original!.absPath,'utf8')).toBe('protected');
+    await first.releaseMessages(['pinned']);await gcMediaCache(1000,root);
+    await expect(stat(original!.absPath)).rejects.toMatchObject({code:'ENOENT'});
+  });
+
+  it('stops before response headers and destroys any late download stream',async()=>{
+    const root=await tempDir(),controller=new AbortController();
+    let respond!:(response:unknown)=>void;
+    const channel={rawClient:{im:{v1:{messageResource:{get:()=>new Promise(resolve=>{respond=resolve;})}}}}} as never;
+    const pending=downloadBounded(channel,'message','key','file',join(root,'temporary'),1024,controller.signal);
+    controller.abort();await expect(pending).rejects.toMatchObject({name:'AbortError'});
+    const late=Readable.from([Buffer.from('late')]);respond({getReadableStream:()=>late});
+    await new Promise(resolve=>setImmediate(resolve));expect(late.destroyed).toBe(true);expect(await readdir(root)).toEqual([]);
   });
 });
 
 function fakeChannel(bytes: Buffer) {
-  return {
-    async downloadResourceToFile(
-      _messageId: string,
-      _fileKey: string,
-      _type: string,
-      destPath: string,
-    ) {
-      await writeFile(destPath, bytes);
-      return { contentType: 'image/png', bytesWritten: bytes.length };
-    },
-  } as never;
+  return {rawClient:{im:{v1:{messageResource:{get:async()=>({headers:{'content-type':'image/png'},getReadableStream:()=>Readable.from([bytes])})}}}}} as never;
 }
 
 async function tempDir(): Promise<string> {

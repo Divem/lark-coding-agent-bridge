@@ -11,7 +11,7 @@ import {
   type ChatPageStepDetail,
   type ChatPageTask,
 } from '../agent/chatpage/adapter';
-import type { ChatPageContinuations, ChatPageTabSelection, ChatPageDispatch } from '../agent/chatpage/continuations';
+import { parseChatPageSessionCommand, type ChatPageContinuations, type ChatPageTabSelection, type ChatPageDispatch } from '../agent/chatpage/continuations';
 import type { AgentEvent } from '../agent/types';
 import { planChatPageNotices } from '../card/chatpage-markdown';
 import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
@@ -31,6 +31,22 @@ interface Menu {
   items: Choice[];
   expires: number;
   recoveryId?: string;
+  pages?: number;
+}
+
+interface ProjectMenu {
+  scope: string;
+  instanceId?: string;
+  generation: number;
+  workspaceIds: string[];
+  expires: number;
+}
+
+interface SessionMenu {
+  scope: string;
+  numbers: number[];
+  pages: number;
+  expires: number;
 }
 
 interface TabRecovery {
@@ -44,6 +60,13 @@ interface TabRecovery {
 
 const PAGE_SIZE = 8;
 const MENU_TTL_MS = 10 * 60_000;
+const TASK_STATUS_COLORS: Record<ChatPageTask['status'], string> = {
+  running: 'blue',
+  'needs-approval': 'orange',
+  completed: 'green',
+  failed: 'red',
+  aborted: 'grey',
+};
 
 function browserGatewayStatus(queried: boolean, instance?: BrowserInstance): string {
   if (!queried) return '网关状态未知';
@@ -54,6 +77,8 @@ function browserGatewayStatus(queried: boolean, instance?: BrowserInstance): str
 
 export class ChatPageMobile {
   private readonly menus = new Map<string, Menu>();
+  private readonly projectMenus = new Map<string, ProjectMenu>();
+  private readonly sessionMenus = new Map<string, SessionMenu>();
   private readonly tabRecoveries = new Map<string, TabRecovery>();
   private readonly taskCards = new Map<string, { scope: string; runScope: string; runId: string }>();
   private readonly deliveries = new Map<string, Promise<number>>();
@@ -91,6 +116,16 @@ export class ChatPageMobile {
   async command(msg: NormalizedMessage, scope: string, enqueue: Enqueue): Promise<boolean> {
     if (msg.rawContentType !== 'text' || msg.replyToMessageId || msg.resources.length) return false;
     if (await this.history.command(msg, scope, this.selectedBrowser(scope))) return true;
+    const sessionCommand = parseChatPageSessionCommand(msg);
+    if (sessionCommand?.type === 'list') {
+      try {
+        await this.showSessions(msg, scope, sessionCommand.page);
+      } catch (error) {
+        log.fail('chatpage-session-menu', error);
+        await this.channel.send(msg.chatId, { text: '暂时无法读取会话，请稍后重试。' }, { replyTo: msg.messageId });
+      }
+      return true;
+    }
     const match = /^\/(profiles|profile|tabs|tab|shot|projects|project|actions|action|pin-action|unpin-action|rename|resend|task)(?:\s+(.+))?$/i.exec(msg.content.trim());
     if (!match) return false;
     const name = match[1]!.toLowerCase();
@@ -139,13 +174,11 @@ export class ChatPageMobile {
           break;
         case 'projects':
         case 'project': {
-          const projects = await this.agent.listWorkspaces(instanceId);
-          if (name === 'projects') {
-            await reply(projects.length ? projects.map(project =>
-              `${project.name}${project.isDefault ? '（默认）' : ''} · ${project.id}`).join('\n') +
-              '\n\n发送 /project <项目名称或 ID> 绑定到当前会话。' : '请先在 ChatPage 注册工作目录。');
+          if (name === 'projects' || !arg) {
+            await this.showProjects(msg, scope, instanceId);
             break;
           }
+          const projects = await this.agent.listWorkspaces(instanceId);
           const matchingNames = projects.filter(project => project.name === arg);
           const chosen = projects.find(project => project.id === arg) ?? (matchingNames.length === 1 ? matchingNames[0] : undefined);
           if (!chosen) {
@@ -237,6 +270,72 @@ export class ChatPageMobile {
       return;
     }
     const reply = (text: string) => this.channel.send(evt.chatId, { text }, { replyTo: evt.messageId });
+    if (value.chatpage === 'resume' || value.chatpage === 'resume-page') {
+      const menu = this.sessionMenus.get(evt.messageId);
+      if (!menu || menu.scope !== scope || menu.expires < Date.now()) {
+        await reply('会话菜单已过期，请重新发送 /resume。');
+        return;
+      }
+      try {
+        if (value.chatpage === 'resume-page') {
+          if (Number.isSafeInteger(value.index) && value.index! >= 1 && value.index! <= menu.pages) {
+            await this.showSessions(evt, scope, value.index!);
+          }
+          return;
+        }
+        const option = evt.action.option;
+        if (!option || !/^[1-9]\d*$/.test(option)) return;
+        const number = Number(option);
+        if (!menu.numbers.includes(number)) return;
+        const token = (evt.raw as { token?: string } | undefined)?.token;
+        const selectionId = `resume:${evt.messageId}:${token ?? `${this.sessions.generation(scope)}:${number}`}`;
+        const result = await this.sessions.resumeSession(scope, selectionId, number);
+        if (result === 'missing') {
+          await reply('该会话已不可用，请重新发送 /resume。');
+        } else if (result === 'resumed') {
+          const name = this.sessions.sessionDisplayName(scope, number);
+          const profile = this.agent.browserProfileName(this.selectedBrowser(scope));
+          await reply(`下一条消息将继续会话 ${number}${name ? `「${name}」` : ''}（${profile}）。已收到的任务仍在原会话中处理。`);
+        }
+      } catch (error) {
+        log.fail('chatpage-session-select', error);
+        await reply('暂时无法读取或保存会话，请稍后重试。');
+      }
+      return;
+    }
+    if (value.chatpage === 'project') {
+      const menu = this.projectMenus.get(evt.messageId);
+      if (!menu || menu.scope !== scope || menu.expires < Date.now()) {
+        await reply('项目菜单已过期，请重新发送 /projects。');
+        return;
+      }
+      const isCurrent = () => menu.instanceId === this.selectedBrowser(scope) &&
+        menu.generation === this.sessions.generation(scope);
+      if (!isCurrent()) {
+        await reply('浏览器 Profile 或会话已切换，请重新发送 /projects。');
+        return;
+      }
+      const workspaceId = evt.action.option;
+      if (!workspaceId || !menu.workspaceIds.includes(workspaceId)) return;
+      try {
+        const projects = await this.agent.listWorkspaces(menu.instanceId);
+        if (!isCurrent()) {
+          await reply('浏览器 Profile 或会话已切换，请重新发送 /projects。');
+          return;
+        }
+        const chosen = projects.find(project => project.id === workspaceId);
+        if (!chosen) {
+          await reply('该项目已不可用，请重新发送 /projects。');
+          return;
+        }
+        await this.sessions.selectWorkspace(scope, chosen.id);
+        await reply(`已切换到项目「${chosen.name}」，当前会话的后续任务将使用该项目。`);
+      } catch (error) {
+        log.fail('chatpage-project-select', error);
+        await reply(describeChatPageError(error));
+      }
+      return;
+    }
     if (value.chatpage === 'stop') {
       const task = this.taskCards.get(evt.messageId);
       if (!task || task.scope !== scope || this.activeRuns.get(task.runScope)?.run.runId !== task.runId) {
@@ -274,7 +373,7 @@ export class ChatPageMobile {
       }
       return;
     }
-    if (value.chatpage !== 'choose' || !Number.isSafeInteger(value.index)) return;
+    if (value.chatpage !== 'choose' && value.chatpage !== 'tab-select' && value.chatpage !== 'tab-page') return;
     const menu = this.menus.get(evt.messageId);
     if (!menu || menu.scope !== scope || menu.expires < Date.now()) {
       await reply(`菜单已过期，请重新发送 ${menu?.command ?? '对应命令'}。`);
@@ -285,7 +384,21 @@ export class ChatPageMobile {
       await reply('这次重试已使用或已过期。你可以重新发送原消息。');
       return;
     }
-    const selected = menu.items[value.index!];
+    if (value.chatpage === 'tab-page') {
+      if (menu.command !== '/tabs' || !Number.isSafeInteger(value.index) || value.index! < 1 || value.index! > (menu.pages ?? 0)) return;
+      if (menu.instanceId !== this.selectedBrowser(scope, recovery?.generation)) {
+        await reply('浏览器 Profile 已切换，请重新发送 /tabs。');
+        return;
+      }
+      await this.showTabs(evt, scope, menu.instanceId, value.index!, menu.recoveryId)
+        .catch(error => reply(describeChatPageError(error)));
+      return;
+    }
+    const index = value.chatpage === 'tab-select'
+      ? menu.items.findIndex(item => 'tab' in item && String(item.tab.tabId) === evt.action.option)
+      : value.index;
+    if (!Number.isSafeInteger(index)) return;
+    const selected = menu.items[index!];
     if (!selected) return;
     if ('profile' in selected) {
       const result = await this.switchBrowserProfile(scope, evt.messageId, selected.profile.instanceId);
@@ -317,7 +430,7 @@ export class ChatPageMobile {
       return;
     }
     enqueue({
-      messageId: `action:${evt.messageId}:${value.index}`,
+      messageId: `action:${evt.messageId}:${index}`,
       chatId: evt.chatId,
       chatType: 'p2p',
       senderId: evt.operator.openId,
@@ -382,22 +495,37 @@ export class ChatPageMobile {
       if (!input.showCard) return;
       const status = problem ? '状态待核实' : CHATPAGE_TASK_STATUS[task.status];
       const elapsed = Math.floor((Date.now() - startedAt) / 1000);
-      const rows = [
-        `${this.sessions.sessionLabel(input.scope, input.generation)} · Profile ${cardProfile}`,
-        task.taskId,
-        `${status} · 耗时 ${elapsed} 秒`,
+      const elements = [
+        plain(`${this.sessions.sessionLabel(input.scope, input.generation)} · Profile ${cardProfile}`),
+        plain(task.taskId),
+        {
+          tag: 'div',
+          text: {
+            tag: 'plain_text',
+            content: `${status} · 耗时 ${elapsed} 秒`,
+            text_color: problem ? 'purple' : TASK_STATUS_COLORS[task.status],
+          },
+        },
       ];
       const reason = problem ?? task.reason;
-      if (reason) rows.push(reason.slice(0, 350));
-      const elements = rows.map(plain);
+      if (reason) elements.push(plain(reason.slice(0, 350)));
       const active = !problem && isChatPageTaskActive(task);
       const steps = validSteps(task);
       if (steps.length > 0) {
         const count = `已执行 ${steps.length} 步`;
         elements.push(active || problem ? plain(count) : stepPanel(count, steps, task.stepDetails));
       }
-      if (active) elements.push(button('停止', { chatpage: 'stop' }));
-      elements.push(button('继续追问', { chatpage: 'follow' }));
+      const follow = button('继续追问', { chatpage: 'follow' });
+      elements.push(active ? {
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: '8px',
+        columns: [button('停止', { chatpage: 'stop' }), follow].map(action => ({
+          tag: 'column',
+          width: 'auto',
+          elements: [action],
+        })),
+      } : follow);
       const next = card('ChatPage 任务', elements);
       const fingerprint = JSON.stringify(next);
       if (lastRendered === fingerprint) return;
@@ -495,6 +623,95 @@ export class ChatPageMobile {
     return instanceId === this.agent.browserProfiles()[0]?.instanceId ? undefined : instanceId;
   }
 
+  private async showProjects(msg: NormalizedMessage, scope: string, instanceId?: string): Promise<void> {
+    const generation = this.sessions.generation(scope);
+    const projects = await this.agent.listWorkspaces(instanceId);
+    if (!projects.length) {
+      await this.channel.send(msg.chatId, { text: '请先在 ChatPage 注册工作目录。' }, { replyTo: msg.messageId });
+      return;
+    }
+    const selectedId = this.sessions.selectedWorkspace(scope, generation);
+    const selected = projects.find(project => project.id === selectedId);
+    const names = projects.map(project => project.name);
+    const { messageId } = await this.channel.send(msg.chatId, {
+      card: card('选择 ChatPage 项目', [
+        plain('选中项目后自动切换并发送确认，当前会话的后续任务将使用该项目。'),
+        {
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: '选择项目，立即切换' },
+          width: 'fill',
+          ...(selected ? { initial_option: selected.id } : {}),
+          options: projects.map(project => ({
+            text: { tag: 'plain_text', content: [
+              project.name,
+              project.isDefault ? '（默认）' : '',
+              names.indexOf(project.name) !== names.lastIndexOf(project.name) ? ` · ${project.id}` : '',
+            ].join('') },
+            value: project.id,
+          })),
+          behaviors: [{ type: 'callback', value: { chatpage: 'project' } }],
+        },
+        plain('也可使用 /project <项目名称或 ID>。'),
+      ]),
+    }, { replyTo: msg.messageId });
+    if (messageId) this.projectMenus.set(messageId, {
+      scope, instanceId, generation, workspaceIds: projects.map(project => project.id), expires: Date.now() + MENU_TTL_MS,
+    });
+    for (const [id, menu] of this.projectMenus) {
+      if (menu.expires < Date.now() || this.projectMenus.size > 64) this.projectMenus.delete(id);
+    }
+  }
+
+  private async showSessions(msg: Pick<NormalizedMessage, 'chatId' | 'messageId'>, scope: string, page: number): Promise<void> {
+    const titles = new Map<string, Record<string, string>>();
+    const result = await this.sessions.listSessionPage(scope, page, instanceId => this.agent.browserProfileName(instanceId),
+      async (_generation, conversationId, instanceId) => {
+        let map = titles.get(instanceId);
+        if (!map) {
+          map = await this.agent.sessionTitles(instanceId).catch(() => ({}));
+          titles.set(instanceId, map);
+        }
+        return map[conversationId];
+      });
+    if (!result.sessions.length) {
+      await this.channel.send(msg.chatId, { text: result.heading }, { replyTo: msg.messageId });
+      return;
+    }
+    const current = result.sessions.find(session => session.current);
+    const navigation = [
+      ...(result.page > 1 ? [button('上一页', { chatpage: 'resume-page', index: result.page - 1 })] : []),
+      ...(result.page < result.pages ? [button('下一页', { chatpage: 'resume-page', index: result.page + 1 })] : []),
+    ];
+    const { messageId } = await this.channel.send(msg.chatId, {
+      card: card('选择 ChatPage 会话', [
+        plain('选中后切换到对应会话和浏览器 Profile，并发送确认。'),
+        {
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: '选择会话，立即切换' },
+          width: 'fill',
+          ...(current ? { initial_option: String(current.number) } : {}),
+          options: result.sessions.map(session => ({
+            text: { tag: 'plain_text', content: `${session.label} · ${session.detail}` },
+            value: String(session.number),
+          })),
+          behaviors: [{ type: 'callback', value: { chatpage: 'resume' } }],
+        },
+        ...(navigation.length ? [{
+          tag: 'column_set', flex_mode: 'none', horizontal_spacing: '8px',
+          columns: navigation.map(action => ({ tag: 'column', width: 'auto', elements: [action] })),
+        }] : []),
+        plain(`第 ${result.page}/${result.pages} 页。也可发送 /resume <编号> 切换，/rename <编号> <别名> 自定义会话名。`),
+      ]),
+    }, { replyTo: msg.messageId });
+    if (messageId) this.sessionMenus.set(messageId, {
+      scope, numbers: result.sessions.map(session => session.number),
+      pages: result.pages, expires: Date.now() + MENU_TTL_MS,
+    });
+    for (const [id, menu] of this.sessionMenus) {
+      if (menu.expires < Date.now() || this.sessionMenus.size > 64) this.sessionMenus.delete(id);
+    }
+  }
+
   private async showProfiles(msg: NormalizedMessage, scope: string, instanceId: string | undefined, page: number): Promise<void> {
     const profiles = this.agent.browserProfiles().flatMap(profile =>
       profile.instanceId ? [{ name: profile.name, id: profile.instanceId }] : []);
@@ -531,7 +748,7 @@ export class ChatPageMobile {
     return `${selected} ${actual} · ${status}。${next}`;
   }
 
-  private async showTabs(msg: NormalizedMessage, scope: string, instanceId: string | undefined, page: number, recoveryId?: string): Promise<void> {
+  private async showTabs(msg: Pick<NormalizedMessage, 'chatId' | 'messageId'>, scope: string, instanceId: string | undefined, page: number, recoveryId?: string): Promise<void> {
     const { identity, tabs } = await this.agent.listTabs(instanceId);
     if (!tabs.length) {
       await this.channel.send(msg.chatId, { text: '当前窗口没有可选网页标签。' }, { replyTo: msg.messageId });
@@ -539,10 +756,42 @@ export class ChatPageMobile {
     }
     const selected = this.agent.fullDelegation ? this.sessions.nextTaskTab(scope, instanceId) : this.sessions.selectedTab(scope, instanceId);
     const rows = tabs.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-    await this.showMenu(msg, scope, `选择目标标签页 · ${this.agent.browserProfileName(instanceId)}`, rows.map(tab => ({
-      label: `${selected?.tabId === tab.id ? '已选 · ' : ''}${tab.id} · ${tab.title || tab.host}`,
-      value: { tab: { ...identity, tabId: tab.id } },
-    })), page, tabs.length, '/tabs', recoveryId, instanceId);
+    const pages = Math.ceil(tabs.length / PAGE_SIZE);
+    const current = rows.find(tab => tab.id === selected?.tabId);
+    const navigation = [
+      ...(page > 1 ? [button('上一页', { chatpage: 'tab-page', index: page - 1 })] : []),
+      ...(page < pages ? [button('下一页', { chatpage: 'tab-page', index: page + 1 })] : []),
+    ];
+    const description = recoveryId ? '选择网页后，将在原会话中重试原消息。'
+      : this.agent.fullDelegation ? '选中的网页仅用于下一条文本任务。' : '选择后，后续任务将使用该网页。';
+    const { messageId } = await this.channel.send(msg.chatId, {
+      card: card(`选择目标标签页 · ${this.agent.browserProfileName(instanceId)}`, [
+        plain(description),
+        ...(rows.length ? [{
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: '选择网页标签页' },
+          width: 'fill',
+          ...(current ? { initial_option: String(current.id) } : {}),
+          options: rows.map(tab => ({
+            text: { tag: 'plain_text', content: `${tab.id} · ${tab.title || tab.host}` },
+            value: String(tab.id),
+          })),
+          behaviors: [{ type: 'callback', value: { chatpage: 'tab-select' } }],
+        }] : [plain(`没有这一页。请输入 1–${pages} 之间的页码。`)]),
+        ...(navigation.length ? [{
+          tag: 'column_set', flex_mode: 'none', horizontal_spacing: '8px',
+          columns: navigation.map(action => ({ tag: 'column', width: 'auto', elements: [action] })),
+        }] : []),
+        plain(recoveryId ? `第 ${page}/${pages} 页` : `第 ${page}/${pages} 页。也可发送 /tabs <页码> 或 /tab <标签页 ID>。`),
+      ]),
+    }, { replyTo: msg.messageId });
+    if (messageId) this.menus.set(messageId, {
+      scope, instanceId, command: '/tabs', items: rows.map(tab => ({ tab: { ...identity, tabId: tab.id } })),
+      expires: Date.now() + MENU_TTL_MS, recoveryId, pages,
+    });
+    for (const [id, menu] of this.menus) {
+      if (menu.expires < Date.now() || this.menus.size > 64) this.menus.delete(id);
+    }
   }
 
   private async showActions(msg: NormalizedMessage, scope: string, instanceId: string | undefined, page: number): Promise<void> {
