@@ -7,6 +7,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the versioning and release rules.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
+### Features
+
+- feat: 飞书单聊富文本、表情与图文混排消息按原顺序归一化送达，支持仅附件消息
+- feat: 完整委托接通图片/文本/PDF/Office/音视频附件原件（受权分块上传，失败说明具体附件与原因）
+- feat: 附件接收记录持久化，重启后按证据恢复准备，未知提交不重放
+- feat: 附件下载预算与缓存策略（bounded-download），复用飞书资源缓存与哈希校验
+
+### Other Changes
+
+- test: 富文本、接收记录、附件解析与委托适配契约测试配套
+
 ## [0.9.0] - 2026-12-06
 
 ### Features
