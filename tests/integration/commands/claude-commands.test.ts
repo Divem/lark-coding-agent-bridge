@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { NormalizedMessage } from '@larksuite/channel';
+import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
+import type { ChatModeCache } from '../../../src/bot/chat-mode-cache.js';
+import { PendingQueue } from '../../../src/bot/pending-queue.js';
+import { handleCardAction } from '../../../src/card/dispatcher.js';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index.js';
 import { createDefaultProfileConfig, type ProfileConfig } from '../../../src/config/profile-schema.js';
 import { SessionStore } from '../../../src/session/store.js';
@@ -95,6 +98,45 @@ describe('Claude slash command visible behavior', () => {
 
     await expect(h.run('/ws remove main')).resolves.toBe(true);
     expect(lastMarkdown(h.channel)).toContain('已删除工作目录别名');
+  });
+
+  it('switches workspaces through the /ws dropdown options', async () => {
+    const h = await createHarness();
+    h.workspaces.setCwd('chat-1', h.tmp.workspace);
+
+    await expect(h.run('/ws save main')).resolves.toBe(true);
+    await expect(h.run('/ws')).resolves.toBe(true);
+
+    const card = lastContent(h.channel).card as Record<string, unknown>;
+    const rendered = JSON.stringify(card);
+    expect(rendered).toContain('select_static');
+    expect(rendered).toContain('ws.use');
+    expect(rendered).toContain('ws.remove');
+    expect(rendered).toContain('main');
+
+    const pending = new PendingQueue(60_000, () => {});
+    const dispatch = (option: string): Promise<void> =>
+      handleCardAction({
+        channel: h.channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
+        evt: {
+          action: { value: { cmd: 'ws.use' }, option },
+          chatId: 'chat-1',
+          messageId: 'om-card',
+          operator: { openId: 'ou-user', name: 'User' },
+        } as unknown as CardActionEvent,
+        sessions: h.sessions,
+        workspaces: h.workspaces,
+        activeRuns: h.activeRuns,
+        agent: h.agent,
+        controls: h.controls,
+        pending,
+        chatModeCache: { resolve: async () => 'p2p' } as unknown as ChatModeCache,
+      });
+
+    await dispatch('main');
+
+    expect(h.workspaces.cwdFor('chat-1')).toBe(await realpath(h.tmp.workspace));
+    expect(lastMarkdown(h.channel)).toContain('已切换到 `main`');
   });
 
   it('revalidates saved workspaces before switching to them', async () => {

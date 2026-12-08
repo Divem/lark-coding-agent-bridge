@@ -472,7 +472,12 @@ describe('ChatPage IM intake', () => {
     expect(h.channel.sent.at(-1)?.content).toEqual(expect.objectContaining({ card: expect.objectContaining({
       header: expect.objectContaining({ title: expect.objectContaining({ content: '选择浏览器 Profile' }) }),
       body: expect.objectContaining({ elements: expect.arrayContaining([
-        expect.objectContaining({ text: expect.objectContaining({ content: '当前 · Edge Work · 网关在线 · 00000002' }) }),
+        expect.objectContaining({
+          tag: 'select_static',
+          options: expect.arrayContaining([
+            expect.objectContaining({ text: expect.objectContaining({ content: '当前 · Edge Work · 网关在线 · 00000002' }) }),
+          ]),
+        }),
       ]) }),
     }) }));
   });

@@ -31,34 +31,78 @@ function shell(title: string, elements: object[]): object {
   };
 }
 
+/** JSON 2.0 shell for cards whose lists are select_static dropdowns. */
+function shell20(title: string, elements: object[]): object {
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: { title: { tag: 'plain_text', content: title }, template: 'blue' },
+    body: { elements },
+  };
+}
+
+function md20(content: string): object {
+  return { tag: 'markdown', content };
+}
+
+/** select_static dropdown that fires `cmd` with the picked option value. */
+function dropdown(
+  placeholder: string,
+  cmd: string,
+  options: { label: string; value: string }[],
+  initial?: string,
+): object {
+  return {
+    tag: 'select_static',
+    placeholder: { tag: 'plain_text', content: placeholder },
+    width: 'fill',
+    ...(initial ? { initial_option: initial } : {}),
+    options: options.map((option) => ({
+      text: { tag: 'plain_text', content: option.label },
+      value: option.value,
+    })),
+    behaviors: [{ type: 'callback', value: { cmd } }],
+  };
+}
+
+function truncate(text: string, max = 60): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  return chars.length > max ? chars.slice(0, max).join('') + '…' : flat;
+}
+
 export function workspacesCard(current: string | undefined, named: Record<string, string>): object {
   const entries = Object.entries(named);
   const elements: object[] = [];
 
-  elements.push(divMd(`当前 cwd：\`${escapeCode(current ?? '(未设置)')}\``));
+  elements.push(md20(`当前 cwd：\`${escapeCode(current ?? '(未设置)')}\``));
 
   if (entries.length === 0) {
     elements.push(HR);
-    elements.push(divMd('暂无命名工作目录。'));
-    elements.push(
-      divMd('💡 发送 `/ws save <name>` 把当前 cwd 存为命名工作目录'),
-    );
-  } else {
-    elements.push(HR);
-    entries.forEach(([name, path], i) => {
-      const marker = path === current ? '  ← 当前' : '';
-      elements.push(divMd(`**${escapeMd(name)}** → \`${escapeCode(path)}\`${marker}`));
-      elements.push(
-        actions([
-          { text: '切换到此处', value: { cmd: 'ws.use', name }, style: 'primary' },
-          { text: '删除', value: { cmd: 'ws.remove', name }, style: 'danger' },
-        ]),
-      );
-      if (i < entries.length - 1) elements.push(HR);
-    });
+    elements.push(md20('暂无命名工作目录。'));
+    elements.push(md20('💡 发送 `/ws save <name>` 把当前 cwd 存为命名工作目录'));
+    return shell20('📂 工作目录', elements);
   }
 
-  return shell('📂 工作目录', elements);
+  elements.push(HR);
+  elements.push(
+    dropdown(
+      '选择目录，立即切换',
+      'ws.use',
+      entries.map(([name, path]) => ({
+        label: `${name} · ${truncate(path)}${path === current ? '（当前）' : ''}`,
+        value: name,
+      })),
+      entries.find(([, path]) => path === current)?.[0],
+    ),
+    dropdown(
+      '选择要删除的目录别名',
+      'ws.remove',
+      entries.map(([name]) => ({ label: name, value: name })),
+    ),
+  );
+
+  return shell20('📂 工作目录', elements);
 }
 
 export interface StatusInfo {
@@ -144,37 +188,32 @@ export interface ResumeEntry {
 
 export function resumeCard(cwd: string, entries: ResumeEntry[]): object {
   const elements: object[] = [];
-  elements.push(divMd(`当前 cwd：\`${escapeCode(cwd)}\``));
+  elements.push(md20(`当前 cwd：\`${escapeCode(cwd)}\``));
 
   if (entries.length === 0) {
     elements.push(HR);
-    elements.push(divMd('此 cwd 下没有历史会话。'));
-    return shell('🔁 恢复历史会话', elements);
+    elements.push(md20('此 cwd 下没有历史会话。'));
+    return shell20('🔁 恢复历史会话', elements);
   }
 
   elements.push(HR);
-  entries.forEach((e, i) => {
-    const marker = e.current ? '  ← 当前' : '';
-    const detail = e.detail ?? `${e.lineCount ?? 0} 条`;
-    const displayId = e.displayId ?? e.sessionId;
-    elements.push(
-      divMd(
-        `**${i + 1}.** ${escapeMd(e.preview)}${marker}\n\`${displayId.slice(0, 8)}…\` · ${e.relTime} · ${escapeMd(detail)}`,
-      ),
-    );
-    elements.push(
-      actions([
-        {
-          text: e.current ? '已是当前会话' : '▸ 恢复此会话',
-          value: { cmd: 'resume.use', arg: e.sessionId },
-          style: e.current ? 'default' : 'primary',
-        },
-      ]),
-    );
-    if (i < entries.length - 1) elements.push(HR);
-  });
+  elements.push(md20('_选择要恢复的会话，点击后立即切换（恢复候选 10 分钟内有效）。_'));
+  elements.push(
+    dropdown(
+      '选择要恢复的会话',
+      'resume.use',
+      entries.map((e, i) => {
+        const detail = e.detail ?? `${e.lineCount ?? 0} 条`;
+        return {
+          label: `${i + 1}. ${truncate(e.preview)}${e.current ? '（当前）' : ''} · ${e.relTime} · ${detail}`,
+          value: e.sessionId,
+        };
+      }),
+      entries.find((e) => e.current)?.sessionId,
+    ),
+  );
 
-  return shell('🔁 恢复历史会话', elements);
+  return shell20('🔁 恢复历史会话', elements);
 }
 
 export function helpCard(agentName = 'Agent'): object {

@@ -33,7 +33,7 @@ interface Harness {
   activeRuns: ActiveRuns;
   pending: PendingQueue;
   run(content: string, options?: { withCatalogIdentity?: boolean; chatMode?: 'p2p' | 'group' | 'topic' }): Promise<boolean>;
-  dispatchResumeArg(arg: string): Promise<void>;
+  dispatchResumeOption(option: string): Promise<void>;
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -80,7 +80,7 @@ describe('agent-aware resume commands', () => {
     expect(lastMarkdown(h.channel)).toContain('已完成');
   });
 
-  it('resumes the selected Claude history entry from the card button callback', async () => {
+  it('resumes the selected Claude history entry from the card dropdown callback', async () => {
     const h = await createHarness('claude');
     h.sessions.set('chat-1', 'sess-current', h.identity.cwdRealpath);
     h.catalog.upsertActive({ ...h.identity, sessionId: 'sess-current', now: 1000 });
@@ -95,12 +95,12 @@ describe('agent-aware resume commands', () => {
     const rendered = JSON.stringify(card);
     expect(rendered).toContain('current prompt');
     expect(rendered).toContain('target prompt');
-    expect(rendered).toContain('sess-tar');
+    expect(rendered).toContain('select_static');
 
     const nonces = resumeArgsFromCard(card);
     expect(nonces).toHaveLength(2);
     expect(nonces[1]).not.toBe('sess-target');
-    await h.dispatchResumeArg(nonces[1]!);
+    await h.dispatchResumeOption(nonces[1]!);
 
     expect(h.sessions.resumeFor('chat-1', h.identity.cwdRealpath)).toBe('sess-target');
     expect(h.catalog.activeFor(h.identity)).toMatchObject({
@@ -210,7 +210,7 @@ describe('agent-aware resume commands', () => {
     expect(lastMarkdown(h.channel)).toContain('已完成');
   });
 
-  it('resumes a Codex history selection from the card button callback', async () => {
+  it('resumes a Codex history selection from the card dropdown callback', async () => {
     const h = await createHarness('codex');
     h.codexHistory.push(codexThread('thread-alpha-secret', 'alpha prompt', 1_700_000_100_000));
 
@@ -218,7 +218,7 @@ describe('agent-aware resume commands', () => {
 
     const [nonce] = resumeArgsFromCard(lastContent(h.channel));
     expect(nonce).toBeTypeOf('string');
-    await h.dispatchResumeArg(nonce!);
+    await h.dispatchResumeOption(nonce!);
 
     expect(h.catalog.activeFor(h.identity)).toMatchObject({
       threadId: 'thread-alpha-secret',
@@ -324,10 +324,10 @@ async function createHarness(
       codexHistoryProvider: async () => codexHistory,
     });
 
-  const dispatchResumeArg = (arg: string): Promise<void> =>
+  const dispatchResumeOption = (option: string): Promise<void> =>
     handleCardAction({
       channel: channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
-      evt: cardEvent({ cmd: 'resume.use', arg }),
+      evt: cardEvent({ cmd: 'resume.use' }, option),
       sessions,
       sessionCatalog: catalog,
       workspaces,
@@ -357,7 +357,7 @@ async function createHarness(
     activeRuns,
     pending,
     run,
-    dispatchResumeArg,
+    dispatchResumeOption,
   };
 }
 
@@ -432,9 +432,9 @@ function message(content: string): NormalizedMessage {
   } as unknown as NormalizedMessage;
 }
 
-function cardEvent(value: Record<string, unknown>): CardActionEvent {
+function cardEvent(value: Record<string, unknown>, option?: string): CardActionEvent {
   return {
-    action: { value },
+    action: { value, ...(option ? { option } : {}) },
     chatId: 'chat-1',
     messageId: 'om-card',
     operator: {
@@ -468,13 +468,17 @@ function resumeNonce(markdown: string): string {
   return nonce;
 }
 
+/** Resume card options carry the nonce (or legacy session id) as their value. */
 function resumeArgsFromCard(card: unknown): string[] {
   const out: string[] = [];
   const visit = (value: unknown): void => {
     if (!value || typeof value !== 'object') return;
     const record = value as Record<string, unknown>;
-    const action = record.value as Record<string, unknown> | undefined;
-    if (action?.cmd === 'resume.use' && typeof action.arg === 'string') out.push(action.arg);
+    if (record.tag === 'select_static' && Array.isArray(record.options)) {
+      for (const option of record.options as Record<string, unknown>[]) {
+        if (typeof option.value === 'string') out.push(option.value);
+      }
+    }
     for (const child of Object.values(record)) {
       if (Array.isArray(child)) child.forEach(visit);
       else visit(child);

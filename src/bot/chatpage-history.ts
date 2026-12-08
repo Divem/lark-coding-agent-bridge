@@ -57,7 +57,11 @@ export class ChatPageHistory {
   async callback(event: CardActionEvent, scope: string, index?: number): Promise<void> {
     if (this.authorizedChat(scope) !== event.chatId) return;
     const card = this.cards.get(event.messageId);
-    const action = Number.isSafeInteger(index) && index! >= 0 ? card?.actions[index!] : undefined;
+    // Buttons carry the action index in the behavior value; a select_static
+    // dropdown reports the picked option value instead.
+    const option = Number(event.action.option);
+    const action = Number.isSafeInteger(index) && index! >= 0 ? card?.actions[index!]
+      : Number.isSafeInteger(option) && option >= 0 ? card?.actions[option] : undefined;
     if (!card || card.scope !== scope || card.expiresAt <= Date.now() || !action) {
       await this.reply(scope, event.messageId, '这张会话卡片已失效。请重新发送 /sessions。');
       return;
@@ -94,6 +98,7 @@ export class ChatPageHistory {
     const actions: Action[] = [];
     const sections: ChatPageCardSection[] = [];
     const buttons: object[] = [];
+    let picker: object | undefined;
     const push = (...elements: object[]) => sections.push({ elements });
     const add = (label: string, value: Action) => buttons.push({
       tag: 'button',
@@ -148,16 +153,25 @@ export class ChatPageHistory {
         add(label, { type: 'detail', grantId, conversationId: session!.id, cursor: nextCursor });
       }
     } else {
-      for (const session of page.sessions ?? []) {
-        add(`${CHATPAGE_HISTORY_STATUS[session.status]} · ${formatDate(session.updatedAt)} · ${session.title || '未命名会话'}`, {
-          type: 'detail', grantId: page.grantId, conversationId: session.id,
-        });
+      const sessions = page.sessions ?? [];
+      if (!sessions.length) push(plain('当前 Profile 没有可显示的会话。'));
+      else {
+        picker = {
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: '选择会话，查看记录' },
+          width: 'fill',
+          options: sessions.map(session => ({
+            text: { tag: 'plain_text', content: `${CHATPAGE_HISTORY_STATUS[session.status]} · ${formatDate(session.updatedAt)} · ${session.title || '未命名会话'}` },
+            value: String(actions.push({ type: 'detail', grantId: page.grantId, conversationId: session.id }) - 1),
+          })),
+          behaviors: [{ type: 'callback', value: { chatpage: 'history' } }],
+        };
       }
-      if (!page.sessions?.length) push(plain('当前 Profile 没有可显示的会话。'));
       if (page.nextCursor) add('更多会话', { type: 'list', grantId: page.grantId, cursor: page.nextCursor });
     }
     const chatId = this.authorizedChat(scope);
     if (!chatId) return;
+    if (picker) push(picker);
     if (buttons.length) push(...buttons);
     const pages = packChatPageSections(sections);
     for (const [index, slice] of pages.entries()) {

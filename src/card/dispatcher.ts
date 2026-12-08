@@ -117,7 +117,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
 
     const [name, ...rest] = cmd.split('.');
     const sub = rest.join(' ');
-    const args = composeArgs(sub, payload);
+    const args = composeArgs(sub, payload, deps.evt.action.option);
 
     try {
       const ok = await runCommandHandler(name ?? '', args, ctx);
@@ -239,13 +239,14 @@ function isSignedBridgeCallback(payload: Record<string, unknown>): boolean {
 
 /** Turn a button payload like {cmd:'ws.use', name:'proj-a'} into the arg
  * string the text-command handler expects: 'use proj-a'. Accepts `arg`
- * (preferred, generic) or `name` (legacy ws cards). */
-function composeArgs(sub: string, payload: Record<string, unknown>): string {
+ * (preferred, generic), `name` (legacy ws cards), or — for select_static
+ * dropdowns whose behavior value carries only the cmd — the picked option. */
+function composeArgs(sub: string, payload: Record<string, unknown>, option?: string): string {
   if (!sub) return '';
   const arg =
     (typeof payload.arg === 'string' && payload.arg) ||
     (typeof payload.name === 'string' && payload.name) ||
-    '';
+    (option ?? '');
   return arg ? `${sub} ${arg}` : sub;
 }
 

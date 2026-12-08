@@ -596,7 +596,7 @@ if (!response) {
     const actionMenuId = `om_${sent}`;
     await mobile.callback({
       messageId: actionMenuId, chatId: 'oc_fixture', operator: { openId: 'owner' },
-      action: { tag: 'button', value: { chatpage: 'choose', index: 0 } },
+      action: { tag: 'select_static', value: { chatpage: 'choose' }, option: '0' },
     }, 'dm', enqueue);
     expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ content: '总结网页' }), {
       tab: mobile.selectedTab('dm'), actionId: 'summary', replyTo: actionMenuId,
@@ -615,14 +615,21 @@ if (!response) {
     expect(profilesCard).toEqual(expect.objectContaining({
       header: expect.objectContaining({ title: expect.objectContaining({ content: '选择浏览器 Profile' }) }),
       body: expect.objectContaining({ elements: expect.arrayContaining([
-        expect.objectContaining({ text: expect.objectContaining({ content: '当前 · chrome-dawin · 网关在线 · 00000001' }) }),
-        expect.objectContaining({ text: expect.objectContaining({ content: 'edge-work · 网关离线 · 00000002' }) }),
+        expect.objectContaining({
+          tag: 'select_static',
+          initial_option: '0',
+          options: [
+            expect.objectContaining({ text: expect.objectContaining({ content: '当前 · chrome-dawin · 网关在线 · 00000001' }) }),
+            expect.objectContaining({ text: expect.objectContaining({ content: 'edge-work · 网关离线 · 00000002' }) }),
+          ],
+          behaviors: [{ type: 'callback', value: { chatpage: 'choose' } }],
+        }),
       ]) }),
     }));
     expect(JSON.stringify(profilesCard)).not.toContain('unconfigured');
     const profileMenuId = `om_${sent}`;
     await mobile.callback({
-      ...chooseSecond, messageId: profileMenuId, action: { tag: 'button', value: { chatpage: 'choose', index: 1 } },
+      ...chooseSecond, messageId: profileMenuId, action: { tag: 'select_static', value: { chatpage: 'choose' }, option: '1' },
     }, 'dm', enqueue);
     expect(send).toHaveBeenLastCalledWith('oc_fixture', {
       text: '已选中 edge-work · 标识末尾 00000002（飞书别名 edge） · 网关离线。',
@@ -632,7 +639,13 @@ if (!response) {
     await mobile.command(command('/profiles'), 'dm', enqueue);
     expect(send.mock.lastCall?.[1].card).toEqual(expect.objectContaining({
       body: expect.objectContaining({ elements: expect.arrayContaining([
-        expect.objectContaining({ text: expect.objectContaining({ content: '当前 · edge · 网关状态未知 · 00000002' }) }),
+        expect.objectContaining({
+          tag: 'select_static',
+          initial_option: '1',
+          options: expect.arrayContaining([
+            expect.objectContaining({ text: expect.objectContaining({ content: '当前 · edge · 网关状态未知 · 00000002' }) }),
+          ]),
+        }),
       ]) }),
     }));
     const edgeProfileMenuId = `om_${sent}`;
@@ -640,7 +653,7 @@ if (!response) {
     expect(send).toHaveBeenLastCalledWith('oc_fixture', { text: expect.stringContaining('Profile 已切换') }, expect.anything());
     await mobile.callback({
       ...chooseSecond, messageId: edgeProfileMenuId,
-      action: { tag: 'button', value: { chatpage: 'choose', index: 0 } },
+      action: { tag: 'select_static', value: { chatpage: 'choose' }, option: '0' },
     }, 'dm', enqueue);
     expect(mobile.selectedBrowser('dm')).toBe(ready.instances[0]!.id);
     expect(mobile.selectedTab('dm')?.tabId).toBe(84);

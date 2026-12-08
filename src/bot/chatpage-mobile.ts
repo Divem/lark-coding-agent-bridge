@@ -373,6 +373,22 @@ export class ChatPageMobile {
       }
       return;
     }
+    if (value.chatpage === 'menu-page') {
+      const menu = this.menus.get(evt.messageId);
+      if (!menu || menu.scope !== scope || menu.expires < Date.now()) {
+        await reply(`菜单已过期，请重新发送 ${menu?.command ?? '对应命令'}。`);
+        return;
+      }
+      if (!Number.isSafeInteger(value.index) || value.index! < 1 || value.index! > (menu.pages ?? 0)) return;
+      const page = value.index!;
+      const rerender = menu.command === '/profiles'
+        ? this.showProfiles(evt, scope, menu.instanceId, page)
+        : menu.command === '/actions'
+          ? this.showActions(evt, scope, menu.instanceId, page)
+          : Promise.resolve();
+      await rerender.catch(error => reply(describeChatPageError(error)));
+      return;
+    }
     if (value.chatpage !== 'choose' && value.chatpage !== 'tab-select' && value.chatpage !== 'tab-page') return;
     const menu = this.menus.get(evt.messageId);
     if (!menu || menu.scope !== scope || menu.expires < Date.now()) {
@@ -396,7 +412,7 @@ export class ChatPageMobile {
     }
     const index = value.chatpage === 'tab-select'
       ? menu.items.findIndex(item => 'tab' in item && String(item.tab.tabId) === evt.action.option)
-      : value.index;
+      : value.chatpage === 'choose' ? optionIndex(evt.action.option) : value.index;
     if (!Number.isSafeInteger(index)) return;
     const selected = menu.items[index!];
     if (!selected) return;
@@ -712,7 +728,7 @@ export class ChatPageMobile {
     }
   }
 
-  private async showProfiles(msg: NormalizedMessage, scope: string, instanceId: string | undefined, page: number): Promise<void> {
+  private async showProfiles(msg: Pick<NormalizedMessage, 'chatId' | 'messageId'>, scope: string, instanceId: string | undefined, page: number): Promise<void> {
     const profiles = this.agent.browserProfiles().flatMap(profile =>
       profile.instanceId ? [{ name: profile.name, id: profile.instanceId }] : []);
     if (!profiles.length) {
@@ -726,11 +742,16 @@ export class ChatPageMobile {
       const status = browserGatewayStatus(instances !== undefined, instance);
       return {
         label: `${profile.id === instanceId ? '当前 · ' : ''}${label} · ${status} · ${profile.id.slice(-8)}`,
-        value: { profile: { instanceId: profile.id } },
+        value: { profile: { instanceId: profile.id } } as Choice,
+        current: profile.id === instanceId,
       };
     });
-    await this.showMenu(msg, scope, '选择浏览器 Profile', rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-      page, rows.length, '/profiles');
+    const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+    const current = pageRows.findIndex(row => row.current);
+    await this.showMenu(msg, scope, '选择浏览器 Profile',
+      pageRows.map(row => ({ label: row.label, value: row.value })),
+      page, rows.length, '/profiles', undefined, undefined,
+      current >= 0 ? String((page - 1) * PAGE_SIZE + current) : undefined);
   }
 
   private async switchBrowserProfile(scope: string, messageId: string, instanceId: string): Promise<string | undefined> {
@@ -794,7 +815,7 @@ export class ChatPageMobile {
     }
   }
 
-  private async showActions(msg: NormalizedMessage, scope: string, instanceId: string | undefined, page: number): Promise<void> {
+  private async showActions(msg: Pick<NormalizedMessage, 'chatId' | 'messageId'>, scope: string, instanceId: string | undefined, page: number): Promise<void> {
     const pinned = this.sessions.pinnedActions(scope, this.actionPreferences(instanceId));
     let listing: { id: string; label: string }[] = [];
     let problem: string | undefined;
@@ -822,21 +843,39 @@ export class ChatPageMobile {
   }
 
   private async showMenu(
-    msg: NormalizedMessage, scope: string, title: string, rows: { label: string; value: Choice }[],
+    msg: Pick<NormalizedMessage, 'chatId' | 'messageId'>, scope: string, title: string, rows: { label: string; value: Choice }[],
     page: number, size: number, command: string, recoveryId?: string, instanceId = this.selectedBrowser(scope),
+    initial?: string,
   ): Promise<void> {
     const pages = Math.ceil(size / PAGE_SIZE);
-    const footer = recoveryId ? `第 ${page}/${pages} 页` : `第 ${page}/${pages} 页。发送 ${command} <页码> 查看其他页。`;
+    const navigation = [
+      ...(page > 1 ? [button('上一页', { chatpage: 'menu-page', index: page - 1 })] : []),
+      ...(page < pages ? [button('下一页', { chatpage: 'menu-page', index: page + 1 })] : []),
+    ];
     const { messageId } = await this.channel.send(msg.chatId, {
       card: card(title, [
-        ...rows.map((row, index) => button(row.label, { chatpage: 'choose', index })),
-        plain(rows.length ? footer : `没有这一页。请输入 1–${pages} 之间的页码。`),
+        ...(rows.length ? [{
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: '选择一项，立即生效' },
+          width: 'fill',
+          ...(initial ? { initial_option: initial } : {}),
+          options: rows.map((row, index) => ({
+            text: { tag: 'plain_text', content: row.label },
+            value: String(index),
+          })),
+          behaviors: [{ type: 'callback', value: { chatpage: 'choose' } }],
+        }] : [plain(`没有这一页。请输入 1–${pages} 之间的页码。`)]),
         ...(recoveryId && page > 1 ? [button('上一页', { chatpage: 'recovery-tabs', index: page - 1 })] : []),
         ...(recoveryId && page < pages ? [button('下一页', { chatpage: 'recovery-tabs', index: page + 1 })] : []),
+        ...(navigation.length ? [{
+          tag: 'column_set', flex_mode: 'none', horizontal_spacing: '8px',
+          columns: navigation.map(action => ({ tag: 'column', width: 'auto', elements: [action] })),
+        }] : []),
+        plain(`第 ${page}/${pages} 页${recoveryId ? '' : `。发送 ${command} <页码> 查看其他页。`}`),
       ]),
     }, { replyTo: msg.messageId });
     if (messageId) this.menus.set(messageId, {
-      scope, instanceId, command, items: rows.map(row => row.value), expires: Date.now() + MENU_TTL_MS, recoveryId,
+      scope, instanceId, command, items: rows.map(row => row.value), expires: Date.now() + MENU_TTL_MS, recoveryId, pages,
     });
     for (const [id, menu] of this.menus) {
       if (menu.expires < Date.now() || this.menus.size > 64) this.menus.delete(id);
@@ -849,6 +888,14 @@ function parsePage(arg: string): number {
   const page = Number(arg);
   if (!Number.isInteger(page) || page < 1 || page > 10_000) throw new Error('请输入有效的页码。');
   return page;
+}
+
+/** A select_static dropdown reports the picked option value; menu options
+ * encode their item index as the value. */
+function optionIndex(option: string | undefined): number | undefined {
+  if (!option || !/^\d+$/.test(option)) return undefined;
+  const index = Number(option);
+  return Number.isSafeInteger(index) ? index : undefined;
 }
 
 function card(title: string, elements: object[]): object {

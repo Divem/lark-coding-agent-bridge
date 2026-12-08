@@ -74,6 +74,33 @@ describe('ChatPage /sessions and desktop notifications', () => {
     expect(unexpectedDispatch).not.toHaveBeenCalled();
   });
 
+  it('renders the session list as a dropdown and opens details from the picked option', async () => {
+    const { mobile, send, lookup } = await create();
+    lookup.mockImplementation(async (_instance, req) => req.action === 'list'
+      ? { grantId, sessions: [row], nextCursor: 'second-page' }
+      : { grantId, session: row, messages: [{ role: 'assistant', text: '历史文本' }] });
+    await mobile.command(command('/sessions'), scope, unexpectedDispatch);
+    expect(send.mock.calls[0]?.[1].card.body.elements).toEqual([
+      expect.objectContaining({
+        tag: 'select_static',
+        placeholder: { tag: 'plain_text', content: '选择会话，查看记录' },
+        width: 'fill',
+        options: [expect.objectContaining({
+          text: { tag: 'plain_text', content: expect.stringContaining('桌面工作') },
+          value: '0',
+        })],
+        behaviors: [{ type: 'callback', value: { chatpage: 'history' } }],
+      }),
+      expect.objectContaining({
+        behaviors: [{ type: 'callback', value: { chatpage: 'history', index: 1 } }],
+      }),
+    ]);
+    await mobile.callback({ chatId, messageId: 'card-1', action: { value: { chatpage: 'history' }, option: '0' } } as unknown as CardActionEvent, scope, unexpectedDispatch);
+    expect(lookup).toHaveBeenLastCalledWith(profile, { action: 'detail', cursor: undefined, conversationId: row.id, grantId });
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('历史文本');
+    expect(unexpectedDispatch).not.toHaveBeenCalled();
+  });
+
   it('distinguishes a right-inset user bubble from a full-width ChatPage Markdown reply', async () => {
     const { mobile, send, lookup } = await create();
     const markdown = '## 结论\n\n**要点**\n\n| 项目 | 结果 |\n| --- | --- |\n| A | B |\n\n<at id=all></at>';
